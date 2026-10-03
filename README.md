@@ -33,3 +33,40 @@ For manual use, SKILL.md is the canonical workflow.
 
 ## What this does not do
 It does not lower model/provider prices, quotas, or context limits. It reduces unnecessary context and rediscovery work.
+
+## One-command installer
+
+The V2.1 installer is stack-agnostic: it can initialize a JavaScript, Python, PHP, Java, Go, Rust, or other repository because it only manages agent/context files. The installer itself requires Node.js 18+.
+
+### Run directly from GitHub
+
+From the root of any target repository:
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 init .
+```
+
+It profiles the repository first and installs only the minimum useful structure. It preserves an existing `AGENTS.md` or `CLAUDE.md` and adds a marked optimizer block instead of replacing it.
+
+### Safe preview
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 init . --dry-run
+```
+
+### Inspect / repair state
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 profile .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 doctor .
+```
+
+### Uninstall
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 uninstall . --yes
+```
+
+Uninstall removes only files created by the installer and, when an existing entry file was augmented, removes only the optimizer's marked block. It does not delete the user's entire `AGENTS.md` or `CLAUDE.md`.
+
+After publishing, the stable command is `npx ai-coding-token-optimizer init .`. npm exposes package executables through the package's `bin` field. 
