@@ -1,25 +1,35 @@
-# AI Coding Token Optimizer
+# AI Coding Token Optimizer v2
 
-Reusable rules and project-context structure for reducing AI coding-agent token waste.
+Reusable guidance for reducing coding-agent context waste while preserving correctness.
 
-## Goals
-- Search before reading.
-- Read only relevant file ranges.
-- Prevent repeated reads of unchanged files.
-- Compress noisy terminal output.
-- Keep always-loaded instructions small.
-- Maintain a compact project map and task checkpoint.
-- Route simple work to cheaper models when supported by the host agent.
+## What changed in v2
+V2 combines two complementary ideas:
+- **Entry-point economics:** keep always-loaded AGENTS.md / CLAUDE.md small and measurable.
+- **Runtime discipline:** search first, bound large-file reads, suppress repetitive terminal output, and avoid duplicate reads.
 
-## Install into a project
+The key design rule is **minimum structure for the project size**. Do not scaffold ten maps and nine rules into every repository.
 
-Copy these into the target project:
-- `AGENTS.md`
-- `docs/ai/`
-- `rules/`
+## Core model
+- **Tiny/small (≤200 files):** inline map, usually one entry point only.
+- **Medium (201–500):** one primary PRODUCT.md router + useful area READMEs.
+- **Large/monorepo (>500):** hierarchical package routers and conditional domain maps.
 
-Then customize `docs/ai/PROJECT.md`, `ARCHITECTURE.md`, `DATABASE.md`, and `FILE-MAP.md`.
+Maps are navigation hints, not source-of-truth. Source/config/schema wins on facts.
 
-## Important
+## Install
+For a target repository:
+1. Read GITHUB-PROMPT.md into a repository-capable coding agent.
+2. Let the agent profile the target project before creating maps.
+3. Install only the maps/rules that the profile and task justify.
+4. Keep the target project's existing security and release instructions intact.
 
-This repository provides instructions and templates. It does not change model pricing or provider limits by itself.
+For manual use, SKILL.md is the canonical workflow.
+
+## Optional tooling
+- scripts/profile-project.sh detects project size and common domains.
+- scripts/check-maps.py checks entry-point size and local Markdown links.
+- references/verification.md explains no-loss/link/truth checks.
+- references/templates.md contains lean templates instead of eager project scaffolding.
+
+## What this does not do
+It does not lower model/provider prices, quotas, or context limits. It reduces unnecessary context and rediscovery work.

@@ -1,10 +1,18 @@
 # Large Repository Example
 
-Use category maps for a larger repository:
+For a large repository:
 
-- PRODUCT.md → application structure
-- CONTENT.md → user-facing content
-- OPERATIONS.md → build/deploy/recovery
-- package-specific map files → only where needed
+```text
+AGENTS.md
+docs/
+  map/
+    PRODUCT.md
+    ARCHITECTURE.md   # only when cross-package structure needs it
+packages/
+  web/
+    AGENTS.md or README.md
+  api/
+    AGENTS.md or README.md
+```
 
-The agent should read one relevant map first, then search and inspect actual source.
+Load only the router relevant to the task. Domain maps are conditional. The root entry point remains small.
