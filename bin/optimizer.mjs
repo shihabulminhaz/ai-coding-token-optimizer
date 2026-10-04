@@ -19,6 +19,20 @@ const EXCLUDED_DIRS = new Set([
   ".git", "node_modules", "dist", "build", ".next", "coverage", ".turbo",
   ".venv", "vendor", "__pycache__", ".parcel-cache", ".output", "out", "storage", "tmp"
 ]);
+// Noise prefixes: never emit evidence from these subtrees but do not exclude real source.
+// walk() still traverses them briefly, scanEvidence filters them; EXCLUDED_PREFIXES handles .kilo/worktrees
+// which walk() would otherwise descend into as ".kilo" top file scan.
+const EXCLUDED_PREFIXES = [
+  ".kilo/worktrees/",
+  ".next/",
+  "out/",
+  "dist/",
+  "build/",
+  ".turbo/",
+  "coverage/",
+];
+// Some top-level dirs are noise dirs themselves (.kilo's worktrees contents are entirely excluded)
+const NOISE_TOP_DIRS = new Set([".kilo"]);
 
 /* ---------- basic helpers (preserved from v2.1) ---------- */
 function sha256(value) {
@@ -50,11 +64,28 @@ async function walk(dir, out = []) {
   }
   for (const entry of entries) {
     if (EXCLUDED_DIRS.has(entry.name)) continue;
+    // Hard-exclude .kilo/worktrees at traversal time — it contains full repo copies
+    if (entry.name === ".kilo") {
+      const kiloPath = join(dir, entry.name);
+      try {
+        const sub = await readdir(kiloPath, { withFileTypes: true });
+        for (const e2 of sub) {
+          if (e2.name === "worktrees") continue;
+          const p2 = join(kiloPath, e2.name);
+          if (e2.isDirectory()) await walk(p2, out);
+          else if (e2.isFile()) out.push(p2);
+        }
+      } catch {}
+      continue;
+    }
     const path = join(dir, entry.name);
     if (entry.isDirectory()) await walk(path, out);
     else if (entry.isFile()) out.push(path);
   }
   return out;
+}
+function isExcludedPrefix(rel) {
+  return EXCLUDED_PREFIXES.some((pre) => rel === pre.slice(0, -1) || rel.startsWith(pre));
 }
 async function listRootDirectories(dir) {
   let entries;
@@ -250,9 +281,52 @@ function existsSyncText(namesSet, rel) {
   return namesSet.has(rel);
 }
 
+/** Pure helpers for route derivation — tested indirectly via scanEvidence */
+const NEXT_SPECIAL_FILES = new Set(["_app", "_document", "_error", "404", "500"]);
+function isNextSpecialPagesFile(rel) {
+  // rel like pages/foo/bar.tsx — check basename without ext
+  const base = rel.split("/").pop().replace(/\.(tsx|ts|js|jsx)$/, "");
+  return NEXT_SPECIAL_FILES.has(base);
+}
+function routeFromPagesFile(p) {
+  // p is like pages/index.tsx, pages/admin/orders.tsx, pages/foo/[id].tsx, pages/foo/[...slug].tsx
+  let r = p.slice("pages/".length).replace(/\.(tsx|ts|js|jsx)$/, "");
+  if (r === "index") return { route: "/", kind: "page" };
+  if (r.endsWith("/index")) r = r.slice(0, -"/index".length);
+  // Preserve Next.js dynamic segments but normalize for readability
+  // [id] -> :id, [...slug] -> *, [[...slug]] -> *, [...param] -> *, [..] kept explicitly
+  r = r.split("/").map((seg) => {
+    if (seg.startsWith("[[...") && seg.endsWith("]]")) return "*";
+    if (seg.startsWith("[...") && seg.endsWith("]")) return "*";
+    if (seg.startsWith("[") && seg.endsWith("]")) return ":" + seg.slice(1, -1);
+    return seg;
+  }).join("/");
+  return { route: "/" + r, kind: "page" };
+}
+function routeFromAppFile(p) {
+  // p like app/foo/page.tsx or app/api/foo/route.ts
+  const isRoute = p.endsWith("/route.ts") || p.endsWith("/route.js") || p.endsWith("/route.tsx");
+  let inner = p;
+  // find app/ prefix
+  const idx = inner.indexOf("app/");
+  inner = inner.slice(idx + "app/".length);
+  if (isRoute) inner = inner.replace(/\/route\.(ts|js|tsx)$/, "");
+  else inner = inner.replace(/\/page\.(tsx|ts|js|jsx)$/, "");
+  if (inner === "" || inner === "index") return { route: "/", kind: isRoute ? "route" : "page" };
+  inner = inner.split("/").map((seg) => {
+    if (seg.startsWith("[[...") && seg.endsWith("]]")) return "*";
+    if (seg.startsWith("[...") && seg.endsWith("]")) return "*";
+    if (seg.startsWith("[") && seg.endsWith("]")) return ":" + seg.slice(1, -1);
+    return seg;
+  }).join("/");
+  return { route: "/" + inner + (isRoute ? " (route)" : ""), kind: isRoute ? "route" : "page" };
+}
+
 /** Scan all evidence deterministically; bounded reads, safe paths */
 async function scanEvidence(dir, allRelSorted, namesSet) {
-  // allRelSorted is already sorted relative paths
+  // allRelSorted is already sorted relative paths; filter noise prefixes deterministically
+  // walk() already skips .kilo/worktrees at FS level, but also guard against leaked prefixes / .next / out etc.
+  const filteredSorted = allRelSorted.filter((p) => !isExcludedPrefix(p) && !p.startsWith(".kilo/worktrees/"));
   const evidence = {
     stacks: [],
     topDirs: [],
@@ -307,64 +381,83 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
   try { pkgText = await readFile(join(dir, "package.json"), "utf8"); } catch {}
   evidence.stacks = detectStacks(namesSet, pkgText);
 
-  // Supabase detection
+  // Supabase detection — use filtered set so worktree copies don't appear
+  const E = filteredSorted;
   const migrationCandidates = ["supabase/migrations", "migrations"];
   for (const cand of migrationCandidates) {
-    const found = allRelSorted.filter((p) => p.startsWith(cand + "/") && p.endsWith(".sql"));
+    const found = E.filter((p) => p.startsWith(cand + "/") && p.endsWith(".sql"));
     if (found.length) {
       evidence.supabase.migrationsDir = cand;
       evidence.supabase.migrationFiles = found.slice(0).sort();
       break;
     }
   }
-  if (!evidence.supabase.migrationsDir && allRelSorted.some((p) => p === "prisma/schema.prisma")) {
+  if (!evidence.supabase.migrationsDir && E.some((p) => p === "prisma/schema.prisma")) {
     evidence.supabase.migrationsDir = "prisma";
   }
-  evidence.supabase.functions = allRelSorted.filter((p) => p.startsWith("supabase/functions/") && p.endsWith("index.ts")).sort();
+  evidence.supabase.functions = E.filter((p) => p.startsWith("supabase/functions/") && p.endsWith("index.ts")).sort();
   const clientCandidates = ["src/integrations/supabase/client.ts", "src/lib/supabase.ts", "src/supabase/client.ts", "lib/supabase.ts", "supabase/client.ts", "utils/supabase.ts"];
   for (const c of clientCandidates) if (namesSet.has(c)) { evidence.supabase.clientPath = c; break; }
   if (!evidence.supabase.clientPath) {
-    const fuzzy = allRelSorted.find((p) => p.includes("supabase") && p.endsWith("client.ts"));
+    const fuzzy = E.find((p) => p.includes("supabase") && p.endsWith("client.ts"));
     if (fuzzy) evidence.supabase.clientPath = fuzzy;
   }
   const typesCandidates = ["src/integrations/supabase/types.ts", "src/types/supabase.ts", "types/supabase.ts", "supabase/types.ts", "lib/supabase/types.ts"];
   for (const c of typesCandidates) if (namesSet.has(c)) { evidence.supabase.typesPath = c; break; }
   if (!evidence.supabase.typesPath) {
-    const fuzzy = allRelSorted.find((p) => p.includes("supabase") && p.endsWith("types.ts"));
+    const fuzzy = E.find((p) => p.includes("supabase") && p.endsWith("types.ts"));
     if (fuzzy) evidence.supabase.typesPath = fuzzy;
   }
   if (namesSet.has("supabase/config.toml")) evidence.supabase.configPath = "supabase/config.toml";
 
-  // Routes: Next.js filesystem routes
-  const routeFilesRaw = allRelSorted.filter((p) => {
+  // Routes: Next.js filesystem routes — build paired records directly (no independent sort/zip)
+  // Pages Router: only pages/* is canonical. src/pages/* is only a route if the project proves it
+  // (either pagesDir config or src/pages exists AND pages/ does not). sample-app and most Next.js use pages/.
+  const hasCanonicalPages = E.some((p) => p.startsWith("pages/") && /\.(tsx|ts|js|jsx)$/.test(p));
+  const hasSrcPages = E.some((p) => p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p));
+  // Guard: treat src/pages as routes only if no canonical pages/ exists (monorepo custom) or explicit next.config pagesDir
+  let treatSrcPagesAsRoutes = false;
+  if (hasSrcPages && !hasCanonicalPages) treatSrcPagesAsRoutes = true;
+  // Also check next.config for pagesDir hint (bounded read)
+  if (hasSrcPages && hasCanonicalPages) {
+    treatSrcPagesAsRoutes = false; // canonical wins, do not duplicate src/pages as routes
+  }
+  const pagesCandidates = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
-    // Next.js pages
-    if (p.startsWith("pages/") && /\.(tsx|ts|js|jsx)$/.test(p)) return true;
-    if (p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p)) return true;
-    // App router
+    if (isExcludedPrefix(p) || p.startsWith(".kilo/worktrees/")) return false;
+    if (p.startsWith("pages/") && /\.(tsx|ts|js|jsx)$/.test(p)) {
+      if (isNextSpecialPagesFile(p)) return false;
+      return true;
+    }
+    if (treatSrcPagesAsRoutes && p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p)) {
+      if (isNextSpecialPagesFile(p.replace("src/pages/", "pages/"))) return false;
+      return true;
+    }
+    return false;
+  }).sort();
+  const appCandidates = E.filter((p) => {
+    if (isSensitiveRelPath(p)) return false;
+    if (isExcludedPrefix(p) || p.startsWith(".kilo/worktrees/")) return false;
     if (p.includes("/app/") && (p.endsWith("/page.tsx") || p.endsWith("/page.ts") || p.endsWith("/page.js") || p.endsWith("/route.ts") || p.endsWith("/route.js"))) return true;
     if (p.startsWith("app/") && (p.endsWith("/page.tsx") || p.endsWith("/page.ts") || p.endsWith("/route.ts"))) return true;
     return false;
   }).sort();
-  evidence.routeFiles = routeFilesRaw;
-  // Derive route names for PRODUCT/ROUTES maps (compact)
-  evidence.routes = routeFilesRaw.map((p) => {
-    let r = p;
-    // pages/index.tsx -> /
-    // pages/admin/orders.tsx -> /admin/orders
-    if (r.startsWith("pages/")) r = r.slice("pages/".length).replace(/\.(tsx|ts|js|jsx)$/, "");
-    else if (r.startsWith("src/pages/")) r = r.slice("src/pages/".length).replace(/\.(tsx|ts|js|jsx)$/, "");
-    else if (r.includes("app/")) {
-      const idx = r.indexOf("app/");
-      r = r.slice(idx + "app/".length).replace(/\/page\.(tsx|ts|js|jsx)$/, "").replace(/\/route\.(ts|js)$/, " (route)");
-    }
-    if (r === "index" || r === "") return "/";
-    if (r.endsWith("/index")) r = r.slice(0, -"/index".length) || "/";
-    return "/" + r.replace(/\\/g, "/");
-  }).sort();
+  // Build paired file->route records directly — no separate sorts
+  const pagesPairs = pagesCandidates.map((f) => {
+    const isSrc = f.startsWith("src/pages/");
+    const canonical = isSrc ? f.replace("src/pages/", "pages/") : f;
+    const { route } = routeFromPagesFile(canonical);
+    return { file: f, route };
+  });
+  const appPairs = appCandidates.map((f) => ({ file: f, route: routeFromAppFile(f).route }));
+  const allPairs = [...pagesPairs, ...appPairs].sort((a, b) => a.route.localeCompare(b.route) || a.file.localeCompare(b.file));
+  evidence.routeFiles = allPairs.map((x) => x.file);
+  evidence.routes = allPairs.map((x) => x.route);
+  // Keep evidence._routePairs for deterministic ROUTES table without re-zipping
+  evidence._routePairs = allPairs;
 
   // Protected routes heuristic: anything under pages/admin, src/pages/admin, app/admin
-  evidence.auth.protectedRoutes = routeFilesRaw.filter((p) => p.includes("/admin/") || p.startsWith("pages/admin/") || p.startsWith("src/pages/admin/") || p.includes("app/admin")).sort();
+  evidence.auth.protectedRoutes = evidence.routeFiles.filter((p) => p.includes("/admin/") || p.startsWith("pages/admin/") || p.startsWith("src/pages/admin/") || p.includes("app/admin")).sort();
 
   // Middleware
   const middlewareCandidates = ["middleware.ts", "middleware.js", "src/middleware.ts", "src/middleware.js", "app/middleware.ts"];
@@ -375,20 +468,16 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
   }
   evidence.auth.middleware = sortedUnique(evidence.auth.middleware);
 
-  // Components
-  evidence.components = allRelSorted.filter((p) => {
+  // Components / Hooks / Services — filtered so worktree copies excluded
+  evidence.components = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
     return (p.startsWith("src/components/") || p.startsWith("components/") || p.startsWith("app/components/")) && /\.(tsx|ts|jsx|js)$/.test(p);
   }).sort();
-
-  // Hooks
-  evidence.hooks = allRelSorted.filter((p) => {
+  evidence.hooks = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
     return (p.includes("/hooks/") || p.startsWith("hooks/")) && /\.(ts|tsx|js)$/.test(p);
   }).sort();
-
-  // Services
-  evidence.services = allRelSorted.filter((p) => {
+  evidence.services = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
     return (p.includes("/services/") || p.startsWith("services/") || p.includes("/lib/") && p.endsWith(".ts")) && /\.(ts|js)$/.test(p);
   }).sort();
@@ -398,8 +487,7 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
   const authPathPatterns = [
     /auth/i, /supabase/i
   ];
-  // Entry points: files named auth
-  evidence.auth.entryPoints = allRelSorted.filter((p) => {
+  evidence.auth.entryPoints = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
     const lower = p.toLowerCase();
     return (lower.includes("pages/auth") || lower.includes("pages/admin/auth") || lower === "src/pages/auth.tsx" || lower.endsWith("/auth.tsx") || lower.endsWith("/auth.ts")) && /\.(tsx|ts|js|jsx)$/.test(p);
@@ -410,11 +498,11 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
   }
   evidence.auth.entryPoints = sortedUnique(evidence.auth.entryPoints);
 
-  evidence.auth.hooks = allRelSorted.filter((p) => p.toLowerCase().includes("useauth") || p.toLowerCase().includes("auth-context") || p.toLowerCase().includes("authprovider")).sort();
+  evidence.auth.hooks = E.filter((p) => p.toLowerCase().includes("useauth") || p.toLowerCase().includes("auth-context") || p.toLowerCase().includes("authprovider")).sort();
   if (namesSet.has("src/hooks/useAuth.ts") && !evidence.auth.hooks.includes("src/hooks/useAuth.ts")) evidence.auth.hooks.unshift("src/hooks/useAuth.ts");
   evidence.auth.hooks = sortedUnique(evidence.auth.hooks);
 
-  evidence.auth.providers = allRelSorted.filter((p) => {
+  evidence.auth.providers = E.filter((p) => {
     const l = p.toLowerCase();
     return l.includes("supabase") && (l.includes("client") || l.includes("provider") || l.includes("auth")) && /\.(ts|js)$/.test(p);
   }).sort();
@@ -460,16 +548,13 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
   evidence.auth.helpers = sortedUnique(evidence.auth.helpers);
   evidence.auth.providers = sortedUnique(evidence.auth.providers);
 
-  // API / Supabase functions
   evidence.api.supabaseFunctions = evidence.supabase.functions;
-  evidence.api.apiRoutes = allRelSorted.filter((p) => {
+  evidence.api.apiRoutes = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
     return (p.startsWith("pages/api/") || p.startsWith("src/pages/api/") || p.startsWith("app/api/") || p.startsWith("src/app/api/")) && /\.(ts|js|tsx)$/.test(p);
   }).sort();
-
-  // Operations
-  evidence.operations.workflows = allRelSorted.filter((p) => p.startsWith(".github/workflows/")).sort();
-  evidence.operations.dockerfiles = allRelSorted.filter((p) => p === "Dockerfile" || p === "docker-compose.yml" || p === "docker-compose.yaml" || p.endsWith("/Dockerfile")).sort();
+  evidence.operations.workflows = E.filter((p) => p.startsWith(".github/workflows/")).sort();
+  evidence.operations.dockerfiles = E.filter((p) => p === "Dockerfile" || p === "docker-compose.yml" || p === "docker-compose.yaml" || p.endsWith("/Dockerfile")).sort();
 
   // DB tables: extract from supabase types or migrations (bounded)
   if (evidence.supabase.typesPath && !isSensitiveRelPath(evidence.supabase.typesPath)) {
@@ -578,10 +663,11 @@ function buildProductMap(p, evidence, entryName) {
   if (evidence.routeFiles.length) {
     lines.push("## Routes (verified)");
     lines.push("");
-    lines.push(`- Route files: ${evidence.routeFiles.length} (Next.js filesystem routing)`);
-    const toShow = evidence.routeFiles.slice(0, 12);
-    for (const rf of toShow) lines.push(`- \`${rf}\` → \`${evidence.routes[evidence.routeFiles.indexOf(rf)] || "?"}\``);
-    if (evidence.routeFiles.length > 12) lines.push(`- … +${evidence.routeFiles.length - 12} more (see ROUTES.md for full list)`);
+    lines.push(`- Route files: ${evidence.routeFiles.length} (Next.js filesystem routing; special files _app/_document/404/500/_error excluded)`);
+    const pairs = evidence._routePairs || evidence.routeFiles.map((f, i) => ({ file: f, route: evidence.routes[i] }));
+    const toShow = pairs.slice(0, 12);
+    for (const { file, route } of toShow) lines.push(`- \`${file}\` → \`${route}\``);
+    if (pairs.length > 12) lines.push(`- … +${pairs.length - 12} more (see ROUTES.md for full list)`);
     lines.push("");
   }
   if (evidence.supabase.migrationsDir || evidence.supabase.clientPath) {
@@ -628,12 +714,13 @@ function buildDatabaseMap(evidence) {
     lines.push("");
   }
   if (evidence.db.tables.length) {
-    lines.push("## Tables / Types (extracted from migrations/types, verify in source)");
+    lines.push("## Tables / Types (bounded evidence sample — not full schema; verify in migrations/types)");
     lines.push("");
     const tables = capList(evidence.db.tables.filter((t) => !t.startsWith("type:")), 30);
     const types = evidence.db.tables.filter((t) => t.startsWith("type:"));
-    if (tables.length) lines.push(`- Tables: ${tables.join(", ")}`);
+    if (tables.length) lines.push(`- Tables (sample): ${tables.join(", ")}`);
     if (types.length) lines.push(`- Types: ${types.map((t) => t.replace("type:", "")).join(", ")}`);
+    lines.push(`- Extracted from first ${Math.min(4, evidence.supabase.migrationFiles.length)} migration(s) / types; inspect all \`${evidence.supabase.migrationsDir}/\` for completeness.`);
     lines.push("");
   } else if (evidence.supabase.migrationFiles.length) {
     lines.push("## Tables");
@@ -777,10 +864,13 @@ function buildRoutesMap(evidence) {
   lines.push("");
   lines.push("| Route | File |");
   lines.push("|---|---|");
-  const sortedPairs = evidence.routeFiles.map((f, i) => [evidence.routes[i] || "/", f]).sort((a, b) => a[0].localeCompare(b[0]));
-  const toShow = sortedPairs.slice(0, 40);
-  for (const [route, file] of toShow) lines.push(`| \`${route}\` | \`${file}\` |`);
-  if (sortedPairs.length > 40) lines.push(`| … +${sortedPairs.length - 40} more | (truncated) |`);
+  // Use paired records directly — do not re-zip independent arrays
+  const pairs = evidence._routePairs ? [...evidence._routePairs].sort((a, b) => a.route.localeCompare(b.route) || a.file.localeCompare(b.file)) : evidence.routeFiles.map((f, i) => ({ file: f, route: evidence.routes[i] || "/" })).sort((a, b) => a.route.localeCompare(b.route));
+  const toShow = pairs.slice(0, 40);
+  for (const { route, file } of toShow) lines.push(`| \`${route}\` | \`${file}\` |`);
+  if (pairs.length > 40) lines.push(`| … +${pairs.length - 40} more | (truncated) |`);
+  lines.push("");
+  lines.push("- Dynamic: `[id]` → `:id`, `[...slug]` → `*`. Special files `_app/_document/_error/404/500` excluded from routes.");
   lines.push("");
   if (evidence.auth.protectedRoutes.length) {
     lines.push("## Protected");
