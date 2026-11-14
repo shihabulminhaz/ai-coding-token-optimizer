@@ -83,8 +83,10 @@ npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure --session befo
 ```
 
 - `measure [path]` prints a static estimate (~4 bytes per token): always-loaded entry size, map size, source size, and what whole-file versus focused reads of large files would cost. It is an estimate of exposure, not a saving.
-- `measure --session <log>` sums real token usage, turns, and wall time from an agent session log (JSONL/JSON with `usage` records, such as Claude Code transcripts or OpenAI-style API logs). Add `--compare <log>` for a before/after percentage. It reads usage numbers only, not message text. Compare the same task on the same model.
+- `measure --session <log>` sums real token usage, turns, and wall time from an agent session log (JSONL/JSON with `usage` records, such as Claude Code transcripts, Kilo Code/OpenCode `export` JSON, or OpenAI-style API logs). Add `--compare <log>` for a before/after percentage. It reads usage numbers only, not message text. Compare the same task on the same model.
 - `--json` prints machine-readable output.
+
+Step-by-step before/after procedure, Kilo Code export commands, and a manual fallback table: [references/measuring.md](references/measuring.md).
 
 ### Uninstall
 

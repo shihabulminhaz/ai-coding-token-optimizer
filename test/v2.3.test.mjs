@@ -170,3 +170,21 @@ test("v2.3: init with options is idempotent and doctor reports no drift", () => 
   assert.equal(await readFile(join(dir, "docs", "map", "PRODUCT.md"), "utf8"), first);
   assert.equal(await readFile(join(dir, ".ai-coding-token-optimizer.json"), "utf8"), firstManifest);
 }));
+
+test("v2.3.1: measure --session reads Kilo/OpenCode export tokens without double counting step parts", () => withProject(async (dir) => {
+  const msg = (id, created, completed, tokens) => ({
+    info: { id, role: "assistant", time: { created, completed }, tokens },
+    parts: [{ type: "step-finish", tokens }, { type: "text", text: "tokens: ignore me" }]
+  });
+  const exp = {
+    info: { id: "ses_1", title: "demo", time: { created: 1767225600000, updated: 1767226200000 } },
+    messages: [
+      { info: { id: "u1", role: "user", time: { created: 1767225600000 } }, parts: [{ type: "text", text: "do it" }] },
+      msg("a1", 1767225601000, 1767225660000, { input: 100, output: 40, reasoning: 10, cache: { read: 1000, write: 200 } }),
+      msg("a2", 1767225700000, 1767226200000, { input: 50, output: 0, reasoning: 0, cache: { read: 2600, write: 0 } })
+    ]
+  };
+  await writeFile(join(dir, "kilo.json"), JSON.stringify(exp));
+  const r = JSON.parse((await run(["measure", "--session", join(dir, "kilo.json"), "--json"])).stdout);
+  assert.deepEqual(r, { turns: 2, inputTokens: 150, cacheReadTokens: 3600, cacheWriteTokens: 200, outputTokens: 50, totalTokens: 4000, wallSeconds: 600, tokensPerTurn: 2000 });
+}));

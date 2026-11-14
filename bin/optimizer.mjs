@@ -35,7 +35,7 @@ const jsonOut = args.includes("--json");
 const withSpeed = args.includes("--with-speed");
 const withRules = args.includes("--with-rules");
 
-const VERSION = "2.3.0";
+const VERSION = "2.3.1";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";
@@ -1367,12 +1367,37 @@ function collectUsage(node, acc, seen) {
     for (const item of node) collectUsage(item, acc, seen);
     return;
   }
-  const ts = node.timestamp ?? node.created_at ?? node.time;
-  if (typeof ts === "string" || typeof ts === "number") {
+  const stamp = (ts) => {
+    if (typeof ts !== "string" && typeof ts !== "number") return;
     const t = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
     if (Number.isFinite(t)) {
       acc.first = Math.min(acc.first, t);
       acc.last = Math.max(acc.last, t);
+    }
+  };
+  const ts = node.timestamp ?? node.created_at ?? node.time;
+  // OpenCode/Kilo exports use time: { created, completed } in epoch ms.
+  if (ts && typeof ts === "object" && !Array.isArray(ts)) {
+    stamp(ts.created);
+    stamp(ts.completed);
+  } else stamp(ts);
+  // OpenCode/Kilo export: assistant message info carries tokens { input, output, reasoning, cache: { read, write } }.
+  // step-finish parts repeat the same numbers per step, so only assistant-role nodes are counted.
+  const tk = node.tokens;
+  if (node.role === "assistant" && tk && typeof tk === "object" && !Array.isArray(tk) && !node.usage) {
+    const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const input = n(tk.input);
+    const output = n(tk.output) + n(tk.reasoning);
+    const cacheRead = n(tk.cache?.read);
+    const cacheWrite = n(tk.cache?.write);
+    const key = typeof node.id === "string" ? node.id : null;
+    if (input + output + cacheRead + cacheWrite > 0 && !(key && seen.has(key))) {
+      if (key) seen.add(key);
+      acc.input += input;
+      acc.output += output;
+      acc.cacheRead += cacheRead;
+      acc.cacheWrite += cacheWrite;
+      acc.turns++;
     }
   }
   const u = node.usage;
