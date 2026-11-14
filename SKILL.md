@@ -79,7 +79,7 @@ After a mapping/adoption run, use references/verification.md or scripts/check-ma
 - no-loss for moved markdown headings/links;
 - documentation claims against source where practical.
 
-Optimization savings count only when correctness is preserved. Do not fabricate token-savings numbers.
+Optimization savings count only when correctness is preserved. Do not fabricate token-savings numbers. For a real number, run the same task before and after and compare the session logs with `measure --session <before> --compare <after>`.
 
 ## 8. Conditional rules
 Detailed rules are on-demand, not always-loaded:
@@ -89,6 +89,7 @@ Detailed rules are on-demand, not always-loaded:
 - rules/optional/context-checkpoint.md → task >20 minutes or spans sessions;
 - rules/optional/model-routing.md → only when the host explicitly supports model switching;
 - rules/optional/redacted-report.md → only after an audit when a report is actually useful.
+- rules/optional/parallel-worktrees.md → large task with independent parts; reduces wall-clock time, not tokens.
 
 Model routing is advisory and must never send auth/DB/security work to a cheap model merely to save tokens.
 

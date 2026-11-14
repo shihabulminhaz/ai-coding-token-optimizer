@@ -1,18 +1,46 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, stat, writeFile, rm } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { mkdir, readFile, readdir, rmdir, stat, writeFile, rm } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
 const command = args[0] || "help";
-const positionalPath = args.slice(1).find((a) => !a.startsWith("-"));
+// Flags that take a value ("--flag value" or "--flag=value"); their values are never the target path.
+const VALUE_FLAGS = new Set(["--session", "--compare"]);
+function parseArgs(list) {
+  const positional = [];
+  const values = {};
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    const eq = a.indexOf("=");
+    if (a.startsWith("--") && eq > 0 && VALUE_FLAGS.has(a.slice(0, eq))) {
+      values[a.slice(0, eq)] = a.slice(eq + 1);
+    } else if (VALUE_FLAGS.has(a)) {
+      values[a] = list[i + 1];
+      i++;
+    } else if (!a.startsWith("-")) {
+      positional.push(a);
+    }
+  }
+  return { positional, values };
+}
+const parsed = parseArgs(args.slice(1));
+const positionalPath = parsed.positional[0];
 const target = resolve(positionalPath || process.cwd());
 const yes = args.includes("--yes");
 const dryRun = args.includes("--dry-run");
+const jsonOut = args.includes("--json");
+const withSpeed = args.includes("--with-speed");
+const withRules = args.includes("--with-rules");
 
-const VERSION = "2.2.0";
+const VERSION = "2.3.0";
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// Optional rule files copied into the target only on explicit opt-in.
+const RULES_DIR = "docs/map/rules";
+const RUNTIME_RULES = ["large-file-guard.md", "terminal-output.md", "duplicate-read.md", "context-checkpoint.md"];
+const SPEED_RULES = ["parallel-worktrees.md"];
 const markerStart = "<!-- ai-coding-token-optimizer:start -->";
 const markerEnd = "<!-- ai-coding-token-optimizer:end -->";
 const EXCLUDED_DIRS = new Set([
@@ -150,8 +178,9 @@ async function profile(dir) {
   if (existsSync(agentsPath)) {
     try {
       const txt = await readFile(agentsPath, "utf8");
-      const optimizerBlock = [markerStart, "# AI Coding Token Optimizer", "Search first; read only the smallest useful context; preserve project rules.", "For files over 250 lines, use a focused range before expanding. Run the narrowest relevant check.", "Maps are navigation hints, not source-of-truth. Source/config/schema wins.", markerEnd].join("\n");
-      if (txt.trim() === optimizerBlock.trim() || txt.trim() === (optimizerBlock + "\n").trim()) {
+      // Pure optimizer block (any option variant): nothing outside the markers.
+      const body = txt.trim();
+      if (body.startsWith(markerStart) && body.endsWith(markerEnd) && body.indexOf(markerEnd) === body.length - markerEnd.length) {
         filtered = filtered.filter((p) => relative(dir, p).replaceAll(sep, "/") !== "AGENTS.md");
       }
     } catch {}
@@ -209,15 +238,34 @@ function removeMarkedBlock(current) {
   const next = [before, after].filter(Boolean).join("\n\n");
   return { changed: true, content: next ? next + "\n" : "" };
 }
+/** Replace the existing marked block in place (used when install options change the block). */
+function replaceMarkedBlock(current, block) {
+  const start = current.indexOf(markerStart);
+  const end = current.indexOf(markerEnd);
+  if (start < 0 || end < start) return { changed: false, content: current };
+  const next = current.slice(0, start) + block + current.slice(end + markerEnd.length);
+  return { changed: next !== current, content: next };
+}
 async function modifyEntry(path, block, modifiedEntries, pointerOnly = false) {
   const current = await readFile(path, "utf8");
-  const result = appendBlock(current, block);
+  const result = current.includes(markerStart) ? replaceMarkedBlock(current, block) : appendBlock(current, block);
   if (result.changed) {
     if (!dryRun) await writeFile(path, result.content, "utf8");
     const rel = relative(target, path).replaceAll(sep, "/");
     modifiedEntries.add(rel);
     log(`Updated existing ${rel}.`);
   }
+}
+/** Entry file created by the installer: refresh its block, keeping the stored hash in sync while pristine. */
+async function refreshCreatedEntry(path, block, createdState) {
+  const rel = relative(target, path).replaceAll(sep, "/");
+  const current = await readFile(path, "utf8");
+  const result = replaceMarkedBlock(current, block);
+  if (!result.changed) return;
+  const wasPristine = createdState[rel]?.sha256 === sha256(current);
+  if (!dryRun) await writeFile(path, result.content, "utf8");
+  if (wasPristine) createdState[rel] = { sha256: sha256(result.content) };
+  log(`Updated ${rel}`);
 }
 
 /* ---------- v2.2: evidence-based helpers ---------- */
@@ -987,12 +1035,19 @@ async function init() {
   const existingAgents = existsSync(join(target, "AGENTS.md"));
   const existingClaude = existsSync(join(target, "CLAUDE.md"));
 
+  // Opt-in options persist across re-runs so the entry block does not flip when a flag is omitted later.
+  const options = {
+    speed: withSpeed || Boolean(previous?.options?.speed),
+    rules: withRules || Boolean(previous?.options?.rules)
+  };
   const fullBlock = [
     markerStart,
     "# AI Coding Token Optimizer",
     "Search first; read only the smallest useful context; preserve project rules.",
     "For files over 250 lines, use a focused range before expanding. Run the narrowest relevant check.",
     "Maps are navigation hints, not source-of-truth. Source/config/schema wins.",
+    ...(options.rules ? [`On-demand rules (open only when the trigger applies): ${RULES_DIR}/ - large files, noisy output, rereads, long tasks.`] : []),
+    ...(options.speed ? [`Large task with independent parts: read ${RULES_DIR}/parallel-worktrees.md before starting.`] : []),
     markerEnd
   ].join("\n");
   const pointerBlock = [
@@ -1002,13 +1057,24 @@ async function init() {
     markerEnd
   ].join("\n");
 
+  // An entry file the installer created itself is tracked in `created` (hash-managed), not `modifiedEntries`.
+  const installerCreated = (rel) => created.has(rel) && !modifiedEntries.has(rel);
+  const applyEntry = (rel, block) =>
+    installerCreated(rel)
+      ? refreshCreatedEntry(join(target, rel), block, createdState)
+      : modifyEntry(join(target, rel), block, modifiedEntries);
   if (existingAgents) {
-    await modifyEntry(join(target, "AGENTS.md"), fullBlock, modifiedEntries);
-    if (existingClaude) await modifyEntry(join(target, "CLAUDE.md"), pointerBlock, modifiedEntries);
+    await applyEntry("AGENTS.md", fullBlock);
+    if (existingClaude) await applyEntry("CLAUDE.md", pointerBlock);
   } else if (existingClaude) {
-    await modifyEntry(join(target, "CLAUDE.md"), fullBlock, modifiedEntries);
+    await applyEntry("CLAUDE.md", fullBlock);
   } else {
     await writeIfMissing(join(target, "AGENTS.md"), fullBlock + "\n", created, createdState);
+  }
+  const ruleNames = [...(options.rules ? RUNTIME_RULES : []), ...(options.speed ? SPEED_RULES : [])];
+  for (const name of ruleNames) {
+    const ruleText = await readFile(join(PACKAGE_ROOT, "rules", "optional", name), "utf8");
+    await upsertManagedFile(join(target, ...RULES_DIR.split("/"), name), ruleText, created, createdState);
   }
   const entryName = existsSync(join(target, "AGENTS.md")) ? "AGENTS.md" : "CLAUDE.md";
 
@@ -1110,6 +1176,7 @@ async function init() {
     createdState,
     modifiedEntries: [...modifiedEntries].sort(),
     entry: entryName,
+    options,
     profile: p,
     evidence: {
       stacks: evidence.stacks,
@@ -1213,20 +1280,232 @@ async function uninstall() {
     const cleaned = removeMarkedBlock(current);
     if (cleaned.changed) await writeFile(path, cleaned.content, "utf8");
   }
+  // Remove directories the uninstall left empty (deepest first); rmdir refuses non-empty ones, so user files are safe.
+  const emptyCandidates = new Set();
+  for (const rel of m.managed || []) {
+    if (!safeManifestPath(rel)) continue;
+    const parts = rel.replaceAll("\\", "/").split("/").slice(0, -1);
+    while (parts.length) {
+      emptyCandidates.add(parts.join("/"));
+      parts.pop();
+    }
+  }
+  for (const rel of [...emptyCandidates].sort((x, y) => y.split("/").length - x.split("/").length)) {
+    try {
+      await rmdir(join(target, rel));
+    } catch {}
+  }
   await rm(manifestPath, { force: true });
   log("uninstalled: removed only installer-managed files/blocks");
+}
+/* ---------- measure ---------- */
+const TEXT_EXT = /\.(md|mdx|txt|js|jsx|mjs|cjs|ts|tsx|json|py|php|rb|go|rs|java|kt|cs|c|h|cpp|hpp|swift|vue|svelte|astro|html|css|scss|sass|less|liquid|twig|sql|sh|ya?ml|toml|graphql|prisma)$/i;
+const LOCK_FILES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "composer.lock", "Cargo.lock", "poetry.lock", "bun.lockb"]);
+// Rough estimate only: ~4 bytes per token for code/English. Real tokenizers differ by model.
+function estTokens(bytes) {
+  return Math.round(bytes / 4);
+}
+async function measureStatic(dir) {
+  const files = await walk(dir);
+  const m = await readManifest(join(dir, ".ai-coding-token-optimizer.json")).catch(() => null);
+  const entries = [];
+  for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+    const path = join(dir, name);
+    if (existsSync(path)) entries.push({ file: name, bytes: (await stat(path)).size });
+  }
+  let sourceBytes = 0;
+  let sourceFiles = 0;
+  let mapBytes = 0;
+  let mapFiles = 0;
+  const large = [];
+  for (const abs of files) {
+    const rel = relative(dir, abs).replaceAll(sep, "/");
+    const base = rel.split("/").pop();
+    if (isExcludedPrefix(rel) || isSensitiveRelPath(rel) || LOCK_FILES.has(base) || !TEXT_EXT.test(base)) continue;
+    let info;
+    try {
+      info = await stat(abs);
+    } catch {
+      continue;
+    }
+    if (info.size > 2 * 1024 * 1024) continue; // generated/minified blobs are not agent reading material
+    if (rel.startsWith("docs/map/")) {
+      mapBytes += info.size;
+      mapFiles++;
+      continue;
+    }
+    sourceBytes += info.size;
+    sourceFiles++;
+    if (info.size >= 6000) {
+      const lines = (await readFile(abs, "utf8")).split("\n").length;
+      if (lines > 250) large.push({ file: rel, lines, bytes: info.size });
+    }
+  }
+  large.sort((a, b) => b.bytes - a.bytes);
+  const entryBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
+  const largeBytes = large.reduce((sum, f) => sum + f.bytes, 0);
+  // A focused read is ~160 lines; the saving is what a whole-file read would cost on top of that.
+  const focusedBytes = large.reduce((sum, f) => sum + Math.min(f.bytes, Math.round((f.bytes / f.lines) * 160)), 0);
+  return {
+    installed: Boolean(m),
+    entryFiles: entries.map((e) => ({ ...e, estTokens: estTokens(e.bytes) })),
+    alwaysLoadedEstTokens: estTokens(entryBytes),
+    maps: { files: mapFiles, estTokens: estTokens(mapBytes) },
+    source: { files: sourceFiles, estTokens: estTokens(sourceBytes) },
+    largeFiles: {
+      count: large.length,
+      wholeReadEstTokens: estTokens(largeBytes),
+      focusedReadEstTokens: estTokens(focusedBytes),
+      top: large.slice(0, 10).map((f) => ({ file: f.file, lines: f.lines, estTokens: estTokens(f.bytes) }))
+    }
+  };
+}
+/** Collect token usage from an agent session log (JSONL or JSON). Reads numbers only, never message text. */
+function collectUsage(node, acc, seen) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectUsage(item, acc, seen);
+    return;
+  }
+  const ts = node.timestamp ?? node.created_at ?? node.time;
+  if (typeof ts === "string" || typeof ts === "number") {
+    const t = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
+    if (Number.isFinite(t)) {
+      acc.first = Math.min(acc.first, t);
+      acc.last = Math.max(acc.last, t);
+    }
+  }
+  const u = node.usage;
+  if (u && typeof u === "object" && !Array.isArray(u)) {
+    const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const cacheRead = n(u.cache_read_input_tokens) || n(u.prompt_tokens_details?.cached_tokens) || n(u.cached_tokens);
+    const cacheWrite = n(u.cache_creation_input_tokens);
+    // Anthropic-style input_tokens excludes cache; OpenAI-style prompt_tokens includes cached tokens.
+    const input = "input_tokens" in u ? n(u.input_tokens) : Math.max(0, n(u.prompt_tokens) - cacheRead);
+    const output = "output_tokens" in u ? n(u.output_tokens) : n(u.completion_tokens);
+    const id = node.id ?? node.message_id ?? node.uuid;
+    const key = typeof id === "string" ? id : null;
+    // Some hosts log one line per content block with the same message id and identical usage.
+    if (input + output + cacheRead + cacheWrite > 0 && !(key && seen.has(key))) {
+      if (key) seen.add(key);
+      acc.input += input;
+      acc.output += output;
+      acc.cacheRead += cacheRead;
+      acc.cacheWrite += cacheWrite;
+      acc.turns++;
+    }
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "usage") continue;
+    if (v && typeof v === "object") collectUsage(v, acc, seen);
+  }
+}
+async function measureSession(file) {
+  if (!file) throw new Error("--session/--compare needs a file path");
+  const path = resolve(file);
+  let text;
+  try {
+    text = await readFile(path, "utf8");
+  } catch {
+    throw new Error(`Session log not found: ${path}`);
+  }
+  const acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, first: Infinity, last: -Infinity };
+  const seen = new Set();
+  let parsedAny = false;
+  try {
+    collectUsage(JSON.parse(text), acc, seen);
+    parsedAny = true;
+  } catch {
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        collectUsage(JSON.parse(line), acc, seen);
+        parsedAny = true;
+      } catch {}
+    }
+  }
+  if (!parsedAny) throw new Error(`Not a JSON/JSONL session log: ${path}`);
+  if (!acc.turns) throw new Error(`No token usage records found in: ${path}`);
+  const total = acc.input + acc.output + acc.cacheRead + acc.cacheWrite;
+  const seconds = Number.isFinite(acc.first) && acc.last > acc.first ? Math.round((acc.last - acc.first) / 1000) : null;
+  return {
+    turns: acc.turns,
+    inputTokens: acc.input,
+    cacheReadTokens: acc.cacheRead,
+    cacheWriteTokens: acc.cacheWrite,
+    outputTokens: acc.output,
+    totalTokens: total,
+    wallSeconds: seconds,
+    tokensPerTurn: Math.round(total / acc.turns)
+  };
+}
+function pct(before, after) {
+  if (!before) return "n/a";
+  const d = ((after - before) / before) * 100;
+  return `${d > 0 ? "+" : ""}${d.toFixed(1)}%`;
+}
+function fmt(n) {
+  return n === null || n === undefined ? "n/a" : n.toLocaleString("en-US");
+}
+async function measure() {
+  const sessionFile = parsed.values["--session"];
+  const compareFile = parsed.values["--compare"];
+  if ("--compare" in parsed.values && !("--session" in parsed.values)) throw new Error("--compare requires --session <before-log>");
+  if ("--session" in parsed.values) {
+    const before = await measureSession(sessionFile);
+    const after = "--compare" in parsed.values ? await measureSession(compareFile) : null;
+    if (jsonOut) {
+      log(JSON.stringify(after ? { before, after } : before, null, 2));
+      return;
+    }
+    const rows = [
+      ["turns", "turns"],
+      ["input tokens", "inputTokens"],
+      ["cache-read tokens", "cacheReadTokens"],
+      ["cache-write tokens", "cacheWriteTokens"],
+      ["output tokens", "outputTokens"],
+      ["total tokens", "totalTokens"],
+      ["tokens per turn", "tokensPerTurn"],
+      ["wall time (s)", "wallSeconds"]
+    ];
+    log(after ? "session comparison (measured from logs)" : "session usage (measured from log)");
+    for (const [label, key] of rows) {
+      if (after) log(`${label.padEnd(20)} ${fmt(before[key]).padStart(14)} -> ${fmt(after[key]).padStart(14)}  ${before[key] === null || after[key] === null ? "n/a" : pct(before[key], after[key])}`);
+      else log(`${label.padEnd(20)} ${fmt(before[key]).padStart(14)}`);
+    }
+    if (after) log("note: only compare runs of the same task on the same model; one pair is an anecdote, not a benchmark.");
+    return;
+  }
+  await assertTargetDirectory(target);
+  const r = await measureStatic(target);
+  if (jsonOut) {
+    log(JSON.stringify(r, null, 2));
+    return;
+  }
+  log(`static context estimate (~4 bytes/token; not a measured saving) installed=${r.installed}`);
+  for (const e of r.entryFiles) log(`entry ${e.file}: ${fmt(e.bytes)} bytes ~${fmt(e.estTokens)} tokens (re-sent every turn)`);
+  if (!r.entryFiles.length) log("entry: none (no AGENTS.md / CLAUDE.md)");
+  log(`maps: ${r.maps.files} files ~${fmt(r.maps.estTokens)} tokens (read on demand)`);
+  log(`source: ${r.source.files} text files ~${fmt(r.source.estTokens)} tokens`);
+  log(`large files (>250 lines): ${r.largeFiles.count}; whole-read ~${fmt(r.largeFiles.wholeReadEstTokens)} tokens vs focused-read ~${fmt(r.largeFiles.focusedReadEstTokens)} tokens`);
+  for (const f of r.largeFiles.top) log(`  ${f.file} (${f.lines} lines, ~${fmt(f.estTokens)} tokens)`);
+  if (r.alwaysLoadedEstTokens > 2000) log("action=entry point is over ~8KB; slim it (it is re-sent on every turn)");
+  log("For a real before/after number: measure --session <before.jsonl> --compare <after.jsonl>");
 }
 async function main() {
   if (command === "init") await init();
   else if (command === "profile") log(JSON.stringify(await profile(target), null, 2));
   else if (command === "doctor") await doctor();
+  else if (command === "measure") await measure();
   else if (command === "uninstall") await uninstall();
   else {
     console.log(`AI Coding Token Optimizer ${VERSION}
 Usage:
-  npx ai-coding-token-optimizer init [path] [--dry-run]
+  npx ai-coding-token-optimizer init [path] [--dry-run] [--with-rules] [--with-speed]
   npx ai-coding-token-optimizer profile [path]
   npx ai-coding-token-optimizer doctor [path]
+  npx ai-coding-token-optimizer measure [path] [--json]
+  npx ai-coding-token-optimizer measure --session <log.jsonl> [--compare <log.jsonl>] [--json]
   npx ai-coding-token-optimizer uninstall [path] --yes [--dry-run]
 `);
   }

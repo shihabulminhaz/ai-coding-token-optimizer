@@ -36,14 +36,14 @@ It does not lower model/provider prices, quotas, or context limits. It reduces u
 
 ## One-command installer
 
-The V2.1 installer is stack-agnostic: it can initialize a JavaScript, Python, PHP, Java, Go, Rust, or other repository because it only manages agent/context files. The installer itself requires Node.js 18+.
+The installer is stack-agnostic: it can initialize a JavaScript, Python, PHP, Java, Go, Rust, or other repository because it only manages agent/context files. The installer itself requires Node.js 18+.
 
 ### Run directly from GitHub
 
 From the root of any target repository:
 
 ```bash
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 init .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init .
 ```
 
 It profiles the repository first and installs only the minimum useful structure. It preserves an existing `AGENTS.md` or `CLAUDE.md` and adds a marked optimizer block instead of replacing it.
@@ -51,20 +51,45 @@ It profiles the repository first and installs only the minimum useful structure.
 ### Safe preview
 
 ```bash
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 init . --dry-run
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --dry-run
 ```
 
 ### Inspect / repair state
 
 ```bash
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 profile .
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 doctor .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer profile .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer doctor .
 ```
+
+These commands run the default branch. To pin a version, append a published tag (for example `#v2.3.0`) after the repository name; check the repository's tags first, because an unpublished tag makes `npx` fail.
+
+### Optional rules (opt-in)
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-rules
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-speed
+```
+
+- `--with-rules` copies the runtime rules (large files, noisy output, rereads, long-task checkpoint) to `docs/map/rules/` and adds a one-line pointer to the entry block.
+- `--with-speed` copies `parallel-worktrees.md`: how to split a large task across git worktrees and parallel agent sessions. This reduces wall-clock time, not tokens.
+
+Both are remembered in the manifest, so later `init` runs keep them. `uninstall` removes them.
+
+### Measure
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure --session before.jsonl --compare after.jsonl
+```
+
+- `measure [path]` prints a static estimate (~4 bytes per token): always-loaded entry size, map size, source size, and what whole-file versus focused reads of large files would cost. It is an estimate of exposure, not a saving.
+- `measure --session <log>` sums real token usage, turns, and wall time from an agent session log (JSONL/JSON with `usage` records, such as Claude Code transcripts or OpenAI-style API logs). Add `--compare <log>` for a before/after percentage. It reads usage numbers only, not message text. Compare the same task on the same model.
+- `--json` prints machine-readable output.
 
 ### Uninstall
 
 ```bash
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 uninstall . --yes
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer uninstall . --yes
 ```
 
 Uninstall removes only files created by the installer and, when an existing entry file was augmented, removes only the optimizer's marked block. It does not delete the user's entire `AGENTS.md` or `CLAUDE.md`.
