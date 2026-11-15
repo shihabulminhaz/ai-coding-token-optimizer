@@ -57,8 +57,9 @@ Keep each router small. Never replace a real dependency with a giant generated f
 
 ## 5. Steady-state task workflow
 1. Read one relevant router only when orientation is needed. Skip maps when the task already names the target path.
-2. Search the exact symbol/path before opening large or unknown files.
-3. For files >250 lines: inspect imports/header, the smallest useful symbol range (typically 80–160 lines), and exports/footer for barrel/index/reducer/init/middleware files. Expand when imports, control flow, tests, or contracts show the local window is insufficient.
+2. Search the exact symbol/path before opening large or unknown files. Batch independent reads and searches into one step: every turn re-sends the whole conversation, so turn count drives cost.
+3. For files >250 lines: locate the symbol, then read one generous range (200–400 lines) plus imports/header in the same step. Do not walk a file in small slices. Read the whole file only for file-wide changes.
+3a. Do not run package installs, full builds or dev servers unless the user asks; if a check fails because something is missing, stop and report it.
 4. Avoid rereading unchanged context. Before rereading after edits/parallel work, check whether the file changed (git diff <file> is sufficient).
 5. Run the narrowest check first. For verbose output (>50 lines) or failures, retain the command, relevant file/line, errors, related warnings, useful stack context, and the tail; do not filter away possible root-cause warnings.
 6. Update only affected router rows when important paths/responsibilities changed. For long or multi-session work, use the optional checkpoint lifecycle.
@@ -79,7 +80,7 @@ After a mapping/adoption run, use references/verification.md or scripts/check-ma
 - no-loss for moved markdown headings/links;
 - documentation claims against source where practical.
 
-Optimization savings count only when correctness is preserved. Do not fabricate token-savings numbers. For a real number, run the same task before and after and compare the session logs with `measure --session <before> --compare <after>`.
+Optimization savings count only when correctness is preserved. Do not fabricate token-savings numbers. For a real number, run the same task before and after and compare the session logs with `measure --session <before> --compare <after>`, or for Kilo Code `measure --kilo <before-id> <after-id>`.
 
 ## 8. Conditional rules
 Detailed rules are on-demand, not always-loaded:

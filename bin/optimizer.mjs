@@ -3,12 +3,13 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rmdir, stat, writeFile, rm } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
 
 const args = process.argv.slice(2);
 const command = args[0] || "help";
 // Flags that take a value ("--flag value" or "--flag=value"); their values are never the target path.
-const VALUE_FLAGS = new Set(["--session", "--compare"]);
+const VALUE_FLAGS = new Set(["--session", "--compare", "--db", "--dir", "--max"]);
 function parseArgs(list) {
   const positional = [];
   const values = {};
@@ -34,18 +35,24 @@ const dryRun = args.includes("--dry-run");
 const jsonOut = args.includes("--json");
 const withSpeed = args.includes("--with-speed");
 const withRules = args.includes("--with-rules");
+const withKiloPlugin = args.includes("--with-kilo-plugin");
 
-const VERSION = "2.3.1";
+const VERSION = "2.4.0";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";
 const RUNTIME_RULES = ["large-file-guard.md", "terminal-output.md", "duplicate-read.md", "context-checkpoint.md"];
 const SPEED_RULES = ["parallel-worktrees.md"];
+// Kilo Code / OpenCode load every .js/.ts file in the project plugin folder at start.
+const KILO_PLUGIN_SRC = ["plugins", "kilo", "ai-coding-token-optimizer.js"];
+const KILO_PLUGIN_DEST = ".kilo/plugin/ai-coding-token-optimizer.js";
 const markerStart = "<!-- ai-coding-token-optimizer:start -->";
 const markerEnd = "<!-- ai-coding-token-optimizer:end -->";
 const EXCLUDED_DIRS = new Set([
   ".git", "node_modules", "dist", "build", ".next", "coverage", ".turbo",
-  ".venv", "vendor", "__pycache__", ".parcel-cache", ".output", "out", "storage", "tmp"
+  ".venv", "vendor", "__pycache__", ".parcel-cache", ".output", "out", "storage", "tmp",
+  // Agent state folders: never project source, and the Kilo plugin writes its log here.
+  ".kilo", ".kilocode", ".opencode"
 ]);
 // Noise prefixes: never emit evidence from these subtrees but do not exclude real source.
 // walk() still traverses them briefly, scanEvidence filters them; EXCLUDED_PREFIXES handles .kilo/worktrees
@@ -59,8 +66,6 @@ const EXCLUDED_PREFIXES = [
   ".turbo/",
   "coverage/",
 ];
-// Some top-level dirs are noise dirs themselves (.kilo's worktrees contents are entirely excluded)
-const NOISE_TOP_DIRS = new Set([".kilo"]);
 
 /* ---------- basic helpers (preserved from v2.1) ---------- */
 function sha256(value) {
@@ -552,7 +557,11 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
 
   evidence.auth.providers = E.filter((p) => {
     const l = p.toLowerCase();
-    return l.includes("supabase") && (l.includes("client") || l.includes("provider") || l.includes("auth")) && /\.(ts|js)$/.test(p);
+    if (!l.includes("supabase") || !/\.(ts|js)$/.test(p)) return false;
+    const authNamed = /auth/.test(l);
+    // Edge functions and shared helpers are auth evidence only when auth-named (not ai-provider, domain-provider).
+    if (l.startsWith("supabase/functions/")) return authNamed;
+    return authNamed || /(^|\/)client\.(ts|js)$/.test(l);
   }).sort();
 
   // Role defs / helpers: sniff limited files for role helpers
@@ -606,9 +615,10 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
 
   // DB tables: extract from supabase types or migrations (bounded)
   if (evidence.supabase.typesPath && !isSensitiveRelPath(evidence.supabase.typesPath)) {
-    const txt = await safeReadSnippet(join(dir, evidence.supabase.typesPath), 12000);
-    // Try to extract table names: look for pattern like "TableName": {
+    const txt = await safeReadSnippet(join(dir, evidence.supabase.typesPath), 1_500_000);
+    // Table/view names: `name: { Row: {` inside the generated Database type.
     const tableMatches = [...txt.matchAll(/"?(\w+)"?\s*:\s*\{\s*Row:/g)].map((m) => m[1]);
+    evidence.db.tablesFromTypes = tableMatches.length > 0;
     if (tableMatches.length) {
       evidence.db.tables = sortedUnique(tableMatches.map((n) => n.trim()).filter(Boolean));
     }
@@ -764,11 +774,13 @@ function buildDatabaseMap(evidence) {
   if (evidence.db.tables.length) {
     lines.push("## Tables / Types (bounded evidence sample — not full schema; verify in migrations/types)");
     lines.push("");
-    const tables = capList(evidence.db.tables.filter((t) => !t.startsWith("type:")), 30);
+    const tables = capList(evidence.db.tables.filter((t) => !t.startsWith("type:")), 80);
     const types = evidence.db.tables.filter((t) => t.startsWith("type:"));
-    if (tables.length) lines.push(`- Tables (sample): ${tables.join(", ")}`);
+    if (tables.length) lines.push(`- ${evidence.db.tablesFromTypes ? "Tables/views (from types)" : "Tables (sample)"}: ${tables.join(", ")}`);
     if (types.length) lines.push(`- Types: ${types.map((t) => t.replace("type:", "")).join(", ")}`);
-    lines.push(`- Extracted from first ${Math.min(4, evidence.supabase.migrationFiles.length)} migration(s) / types; inspect all \`${evidence.supabase.migrationsDir}/\` for completeness.`);
+    lines.push(evidence.db.tablesFromTypes
+      ? `- Extracted from \`${evidence.supabase.typesPath}\`; regenerate types after schema changes.`
+      : `- Extracted from first ${Math.min(4, evidence.supabase.migrationFiles.length)} migration(s); inspect all \`${evidence.supabase.migrationsDir}/\` for completeness.`);
     lines.push("");
   } else if (evidence.supabase.migrationFiles.length) {
     lines.push("## Tables");
@@ -1017,6 +1029,31 @@ async function upsertManagedFile(absPath, newContent, created, createdState) {
   return false;
 }
 
+/** Entry block, sized to the project. Every line here is re-sent on every agent turn, so keep it short. */
+function buildEntryBlock(p, options, evidence) {
+  const large = p.size === "large" || p.monorepo;
+  const lines = [
+    markerStart,
+    "# AI Coding Token Optimizer",
+    "Every turn re-sends the whole conversation, so fewer turns and less tool output save the most.",
+    "Search first; read only what the task needs. Batch independent reads and searches into one step.",
+    "For a large file, locate the symbol, then read one generous range (200-400 lines) instead of many small slices. Never re-read content already in context.",
+    "Do not run package installs, a full build or a dev server unless the user asks; if a check fails because something is missing, stop and report it.",
+    "Run the narrowest check (typecheck/lint/tests for changed files); pipe or filter long output."
+  ];
+  if (p.size !== "small" || p.monorepo) {
+    lines.push("If the task does not name files, start from docs/map/PRODUCT.md. Maps are hints; source/config/schema wins.");
+  }
+  if (large) {
+    const areas = ["DATABASE", "AUTH", "ROUTES", "API", "OPERATIONS"].filter((n) => evidence?.mapsPlanned?.includes(n));
+    if (areas.length) lines.push(`Area maps: docs/map/{${areas.join(",")}}.md - open only the one the task touches.`);
+  }
+  if (options.rules) lines.push(`On-demand rules (open only when the trigger applies): ${RULES_DIR}/ - large files, noisy output, rereads, long tasks.`);
+  if (options.speed) lines.push(`Large task with independent parts: read ${RULES_DIR}/parallel-worktrees.md before starting.`);
+  lines.push(markerEnd);
+  return lines.join("\n");
+}
+
 async function init() {
   await assertTargetDirectory(target);
   const p = await profile(target);
@@ -1035,21 +1072,29 @@ async function init() {
   const existingAgents = existsSync(join(target, "AGENTS.md"));
   const existingClaude = existsSync(join(target, "CLAUDE.md"));
 
+  // Which area maps this run generates (also listed in the entry block for large projects).
+  const isLarge = p.size === "large" || p.monorepo;
+  const shouldHaveDb = Boolean(evidence.supabase.migrationsDir || evidence.db.tables.length || evidence.supabase.clientPath || evidence.supabase.functions.length);
+  const shouldHaveAuth = Boolean(evidence.auth.hooks.length || evidence.auth.entryPoints.length || evidence.auth.protectedRoutes.length || evidence.auth.roleDefs.length || evidence.auth.providers.length) || Boolean(p.auth);
+  const shouldHaveOps = Boolean(evidence.operations.workflows.length || evidence.operations.dockerfiles.length || p.operations);
+  const apiTotal = evidence.api.supabaseFunctions.length + evidence.api.apiRoutes.length;
+  const shouldHaveRoutes = isLarge && evidence.routeFiles.length >= 10;
+  const shouldHaveApi = isLarge && apiTotal >= 5;
+  evidence.mapsPlanned = [
+    ...(shouldHaveDb ? ["DATABASE"] : []),
+    ...(shouldHaveAuth ? ["AUTH"] : []),
+    ...(shouldHaveRoutes ? ["ROUTES"] : []),
+    ...(shouldHaveApi ? ["API"] : []),
+    ...(shouldHaveOps ? ["OPERATIONS"] : [])
+  ];
+
   // Opt-in options persist across re-runs so the entry block does not flip when a flag is omitted later.
   const options = {
     speed: withSpeed || Boolean(previous?.options?.speed),
-    rules: withRules || Boolean(previous?.options?.rules)
+    rules: withRules || Boolean(previous?.options?.rules),
+    kiloPlugin: withKiloPlugin || Boolean(previous?.options?.kiloPlugin)
   };
-  const fullBlock = [
-    markerStart,
-    "# AI Coding Token Optimizer",
-    "Search first; read only the smallest useful context; preserve project rules.",
-    "For files over 250 lines, use a focused range before expanding. Run the narrowest relevant check.",
-    "Maps are navigation hints, not source-of-truth. Source/config/schema wins.",
-    ...(options.rules ? [`On-demand rules (open only when the trigger applies): ${RULES_DIR}/ - large files, noisy output, rereads, long tasks.`] : []),
-    ...(options.speed ? [`Large task with independent parts: read ${RULES_DIR}/parallel-worktrees.md before starting.`] : []),
-    markerEnd
-  ].join("\n");
+  const fullBlock = buildEntryBlock(p, options, evidence);
   const pointerBlock = [
     markerStart,
     "# AI Coding Token Optimizer",
@@ -1075,6 +1120,12 @@ async function init() {
   for (const name of ruleNames) {
     const ruleText = await readFile(join(PACKAGE_ROOT, "rules", "optional", name), "utf8");
     await upsertManagedFile(join(target, ...RULES_DIR.split("/"), name), ruleText, created, createdState);
+  }
+  if (options.kiloPlugin) {
+    const pluginText = await readFile(join(PACKAGE_ROOT, ...KILO_PLUGIN_SRC), "utf8");
+    await upsertManagedFile(join(target, ...KILO_PLUGIN_DEST.split("/")), pluginText, created, createdState);
+  } else if (existsSync(join(target, ".kilo")) || existsSync(join(target, ".kilocodeignore")) || existsSync(join(target, ".kilocode"))) {
+    log("hint: Kilo Code detected. Add --with-kilo-plugin to block installs/builds/dev servers and compact noisy command output.");
   }
   const entryName = existsSync(join(target, "AGENTS.md")) ? "AGENTS.md" : "CLAUDE.md";
 
@@ -1108,19 +1159,16 @@ async function init() {
 
   // Domain maps: evidence-based, not just has() boolean
   // DATABASE.md if we have migrations or tables or supabase client
-  const shouldHaveDb = Boolean(evidence.supabase.migrationsDir || evidence.db.tables.length || evidence.supabase.clientPath || evidence.supabase.functions.length);
   if (shouldHaveDb) {
     const dbContent = buildDatabaseMap(evidence);
     await upsertManagedFile(join(target, "docs", "map", "DATABASE.md"), dbContent, created, createdState);
   }
   // AUTH.md if we have auth hooks, entry points, protected routes, or role defs
-  const shouldHaveAuth = Boolean(evidence.auth.hooks.length || evidence.auth.entryPoints.length || evidence.auth.protectedRoutes.length || evidence.auth.roleDefs.length || evidence.auth.providers.length);
-  if (shouldHaveAuth || p.auth) {
+  if (shouldHaveAuth) {
     const authContent = buildAuthMap(evidence);
     await upsertManagedFile(join(target, "docs", "map", "AUTH.md"), authContent, created, createdState);
   }
   // OPERATIONS.md if workflows/docker or large with vercel etc.
-  const shouldHaveOps = Boolean(evidence.operations.workflows.length || evidence.operations.dockerfiles.length || p.operations);
   if (shouldHaveOps) {
     // Build a compact operations map (reuse previous placeholder if no detail, but now with evidence)
     let opsContent;
@@ -1158,13 +1206,11 @@ async function init() {
   }
 
   // New for large: ROUTES.md and API.md when meaningful
-  const isLarge = p.size === "large" || p.monorepo;
-  if (isLarge && evidence.routeFiles.length >= 10) {
+  if (shouldHaveRoutes) {
     const routesContent = buildRoutesMap(evidence);
     await upsertManagedFile(join(target, "docs", "map", "ROUTES.md"), routesContent, created, createdState);
   }
-  const apiTotal = evidence.api.supabaseFunctions.length + evidence.api.apiRoutes.length;
-  if (isLarge && apiTotal >= 5) {
+  if (shouldHaveApi) {
     const apiContent = buildApiMap(evidence);
     await upsertManagedFile(join(target, "docs", "map", "API.md"), apiContent, created, createdState);
   }
@@ -1220,8 +1266,21 @@ async function doctor() {
   log(`entry_bytes=${entryBytes} profile_drift=${staleProfile}`);
   if (missing.length) missing.forEach((x) => log(`missing=${x}`));
   if (unsafe.length) unsafe.forEach((x) => log(`unsafe_manifest_path=${x}`));
+  log(`options=${JSON.stringify(m.options || {})}`);
+  if (m.options?.kiloPlugin) log(`kilo_plugin=${existsSync(join(target, ...KILO_PLUGIN_DEST.split("/"))) ? "present" : "missing"}`);
   if (entryBytes > 8192) log("action=consider entry-point slimming");
   if (staleProfile) log("action=consider re-running init");
+  // A tracked entry file is restored to its committed version by `git checkout .` / `git stash`.
+  if (m.entry && existsSync(join(target, ".git"))) {
+    try {
+      execFileSync("git", ["ls-files", "--error-unmatch", "--", m.entry], { cwd: target, stdio: "ignore" });
+      execFileSync("git", ["diff", "--quiet", "--", m.entry], { cwd: target, stdio: "ignore" });
+    } catch (e) {
+      if (e?.status === 1 && !e.message?.includes("error-unmatch")) {
+        log(`warning=${m.entry} is tracked by git and differs from the committed version; \`git checkout .\` will bring back the old rules. Commit it, or untrack it with \`git rm --cached ${m.entry}\`.`);
+      }
+    }
+  }
 }
 
 async function uninstallCreatedFile(rel, state) {
@@ -1290,6 +1349,8 @@ async function uninstall() {
       parts.pop();
     }
   }
+  // Agent-owned folders are never removed, even when empty (Kilo/OpenCode keep config and state there).
+  for (const keep of [".kilo", ".kilocode", ".opencode"]) emptyCandidates.delete(keep);
   for (const rel of [...emptyCandidates].sort((x, y) => y.split("/").length - x.split("/").length)) {
     try {
       await rmdir(join(target, rel));
@@ -1342,6 +1403,27 @@ async function measureStatic(dir) {
     }
   }
   large.sort((a, b) => b.bytes - a.bytes);
+  // Ignore candidates: top-level folders whose large files are dumps/fingerprints/logs, not source.
+  const dumpRe = /\.(sql|txt|log|csv|tsv|dump|bak|jsonl)$/i;
+  const byTop = new Map();
+  for (const f of large) {
+    if (!dumpRe.test(f.file)) continue;
+    const parts = f.file.split("/");
+    const key = parts.length > 2 && parts[0] === "docs" ? parts.slice(0, -1).join("/") : parts[0];
+    if (parts.length === 1) continue;
+    const e = byTop.get(key) || { dir: key + "/", files: 0, bytes: 0 };
+    e.files++;
+    e.bytes += f.bytes;
+    byTop.set(key, e);
+  }
+  const ignoreFile = [".kilocodeignore", ".cursorignore", ".codeiumignore", ".aiignore"].find((n) => existsSync(join(dir, n)));
+  const ignoreText = ignoreFile ? await readFile(join(dir, ignoreFile), "utf8") : "";
+  const ignoreCandidates = [...byTop.values()]
+    .filter((e) => e.bytes >= 200_000)
+    .filter((e) => !ignoreText.split(/\r?\n/).some((l) => l.trim().replace(/\/$/, "") === e.dir.replace(/\/$/, "")))
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, 6)
+    .map((e) => ({ dir: e.dir, files: e.files, estTokens: estTokens(e.bytes) }));
   const entryBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
   const largeBytes = large.reduce((sum, f) => sum + f.bytes, 0);
   // A focused read is ~160 lines; the saving is what a whole-file read would cost on top of that.
@@ -1357,6 +1439,12 @@ async function measureStatic(dir) {
       wholeReadEstTokens: estTokens(largeBytes),
       focusedReadEstTokens: estTokens(focusedBytes),
       top: large.slice(0, 10).map((f) => ({ file: f.file, lines: f.lines, estTokens: estTokens(f.bytes) }))
+    },
+    ignoreFile: ignoreFile || null,
+    ignoreCandidates,
+    kiloPlugin: {
+      installed: existsSync(join(dir, ...KILO_PLUGIN_DEST.split("/"))),
+      activity: await pluginActivity(dir)
     }
   };
 }
@@ -1472,7 +1560,43 @@ function pct(before, after) {
 function fmt(n) {
   return n === null || n === undefined ? "n/a" : n.toLocaleString("en-US");
 }
+async function measureKilo() {
+  const kilo = await import(pathToFileURL(join(PACKAGE_ROOT, "scripts", "kilo-usage.mjs")).href);
+  const handle = await kilo.openKiloDb(parsed.values["--db"] || kilo.defaultKiloDb());
+  try {
+    const ids = parsed.positional;
+    if (!ids.length || ids[0] === "list") {
+      const rows = kilo.listSessions(handle, { dirFilter: parsed.values["--dir"], max: Number(parsed.values["--max"] || 10) });
+      if (jsonOut) log(JSON.stringify(rows, null, 2));
+      else for (const r of rows) log(`${r.id}  ${r.when}  ${r.title}`);
+      if (!ids.length) log("Compare: measure --kilo <before-session-id> <after-session-id>");
+      return;
+    }
+    const results = ids.map((id) => kilo.sessionUsage(handle, id) || { session: id, error: "no rows for this session id" });
+    log(jsonOut ? JSON.stringify(results, null, 2) : kilo.formatComparison(results));
+  } finally {
+    handle.db.close();
+  }
+}
+async function pluginActivity(dir) {
+  const path = join(dir, ".kilo", "token-optimizer-log.jsonl");
+  if (!existsSync(path)) return null;
+  const out = { blocked: 0, compacted: 0, charsSaved: 0 };
+  for (const line of (await readFile(path, "utf8")).split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line);
+      if (e.kind === "blocked") out.blocked++;
+      if (e.kind === "compacted") {
+        out.compacted++;
+        out.charsSaved += Math.max(0, (e.beforeChars || 0) - (e.afterChars || 0));
+      }
+    } catch {}
+  }
+  return out;
+}
 async function measure() {
+  if (args.includes("--kilo")) return measureKilo();
   const sessionFile = parsed.values["--session"];
   const compareFile = parsed.values["--compare"];
   if ("--compare" in parsed.values && !("--session" in parsed.values)) throw new Error("--compare requires --session <before-log>");
@@ -1514,8 +1638,16 @@ async function measure() {
   log(`source: ${r.source.files} text files ~${fmt(r.source.estTokens)} tokens`);
   log(`large files (>250 lines): ${r.largeFiles.count}; whole-read ~${fmt(r.largeFiles.wholeReadEstTokens)} tokens vs focused-read ~${fmt(r.largeFiles.focusedReadEstTokens)} tokens`);
   for (const f of r.largeFiles.top) log(`  ${f.file} (${f.lines} lines, ~${fmt(f.estTokens)} tokens)`);
+  if (r.ignoreCandidates.length) {
+    log(`ignore candidates (large dumps the agent never needs; add to ${r.ignoreFile || ".kilocodeignore or your agent's ignore file"}):`);
+    for (const c of r.ignoreCandidates) log(`  ${c.dir} (${c.files} files, ~${fmt(c.estTokens)} tokens)`);
+  }
+  if (r.kiloPlugin.installed) {
+    const a = r.kiloPlugin.activity;
+    log(a ? `kilo plugin: blocked ${a.blocked} install/build/dev commands; compacted ${a.compacted} outputs, ~${fmt(estTokens(a.charsSaved))} tokens removed before the model saw them` : "kilo plugin: installed, no activity recorded yet (reload the agent window)");
+  }
   if (r.alwaysLoadedEstTokens > 2000) log("action=entry point is over ~8KB; slim it (it is re-sent on every turn)");
-  log("For a real before/after number: measure --session <before.jsonl> --compare <after.jsonl>");
+  log("For a real before/after number: measure --kilo <before-id> <after-id> (Kilo Code), or measure --session <before.jsonl> --compare <after.jsonl>");
 }
 async function main() {
   if (command === "init") await init();
@@ -1526,11 +1658,13 @@ async function main() {
   else {
     console.log(`AI Coding Token Optimizer ${VERSION}
 Usage:
-  npx ai-coding-token-optimizer init [path] [--dry-run] [--with-rules] [--with-speed]
+  npx ai-coding-token-optimizer init [path] [--dry-run] [--with-rules] [--with-speed] [--with-kilo-plugin]
   npx ai-coding-token-optimizer profile [path]
   npx ai-coding-token-optimizer doctor [path]
   npx ai-coding-token-optimizer measure [path] [--json]
   npx ai-coding-token-optimizer measure --session <log.jsonl> [--compare <log.jsonl>] [--json]
+  npx ai-coding-token-optimizer measure --kilo [list] [--dir <text>] [--max <n>] [--db <kilo.db>]
+  npx ai-coding-token-optimizer measure --kilo <before-session-id> <after-session-id> [--json]
   npx ai-coding-token-optimizer uninstall [path] --yes [--dry-run]
 `);
   }

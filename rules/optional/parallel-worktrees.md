@@ -11,8 +11,20 @@ This cuts wall-clock time, not tokens. Each parallel agent loads its own context
 
 Do not split: tightly coupled refactors, migrations plus the code that depends on them, debugging with an unknown root cause, or tasks under ~10 minutes.
 
+## Plan output (copy-paste ready)
+When asked to plan a parallel run, output one block per part, each usable as a standalone prompt in a new agent session:
+
+```
+Part <n>: <title>
+Owns: <paths/globs this part may edit>
+Do not touch: <shared contracts and other parts' paths>
+Task: <what to build>
+Done when: <narrow check command + visible behavior>
+```
+
 ## Running
-- One worktree and one branch per part: `git worktree add ../<repo>-<part> -b <part>`.
+- Kilo Code: open Agent Manager, start one session per part with "worktree" isolation, paste that part's block.
+- Otherwise, one worktree and one branch per part: `git worktree add ../<repo>-<part> -b <part>`.
 - One agent session per worktree, started with only that part's plan lines and paths.
 - Each part runs only its own narrow check. Run the full build/test suite once, after merging.
 - In a single session, batch independent reads/searches into one step instead of one call per turn.
