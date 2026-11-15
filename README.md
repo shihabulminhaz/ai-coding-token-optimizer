@@ -1,4 +1,4 @@
-# AI Coding Token Optimizer v2.4
+# AI Coding Token Optimizer v2.5
 
 Reusable guidance for reducing coding-agent context waste while preserving correctness.
 
@@ -97,7 +97,14 @@ Writes `.kilo/plugin/ai-coding-token-optimizer.js` (Kilo loads it at start; relo
 - blocks package installs, full builds and dev servers with a message telling the agent to use a narrow check or ask the user;
 - compacts long output (>80 lines): strips ANSI codes, collapses repeated lines, keeps the head, the tail and error/warning lines from the middle.
 
-It never reads or changes files and never alters read/edit/search results. Allow a blocked command for one task by creating `.kilo/allow-install`; turn compaction off with `.kilo/no-compact`. Activity is logged as numbers only to `.kilo/token-optimizer-log.jsonl` and shown by `measure`.
+For the read tool (read guard, v2.5):
+- widens very small line ranges to 250 lines, so a large file is not walked in many slices;
+- when an unchanged range is read again within the last 6 tool calls, returns a short note instead of the same text; reading the same range again right after the note returns the full text, so the agent never gets stuck. Older reads are always sent again, because the agent may already have pruned them from context; tracking resets on compaction;
+- refuses whole-file reads of lock files (search them instead).
+
+It never changes files and never touches edit/search tools. Allow a blocked command for one task by creating `.kilo/allow-install`; turn compaction off with `.kilo/no-compact`; turn the read guard off with `.kilo/no-read-guard`. Activity is logged as numbers only (no paths or text) to `.kilo/token-optimizer-log.jsonl` and shown by `measure`.
+
+Measured on the same task and model (960-file Next.js project): v2.4 plugin + rules used 21% fewer tokens than the baseline and 33% fewer than v2.3; shell output fell from ~20K to ~3K tokens. One run per condition, so treat it as indicative.
 
 ### Other tools (Tokenade, RTK, snip)
 - **Tokenade** installs a real Kilo/OpenCode plugin and compacts more than shell output (file reads, MCP, web). If you install it, do not also enable `--with-kilo-plugin` compaction (create `.kilo/no-compact`); the install/build guard can stay.

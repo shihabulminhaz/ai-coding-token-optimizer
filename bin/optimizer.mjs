@@ -37,7 +37,7 @@ const withSpeed = args.includes("--with-speed");
 const withRules = args.includes("--with-rules");
 const withKiloPlugin = args.includes("--with-kilo-plugin");
 
-const VERSION = "2.4.1";
+const VERSION = "2.5.0";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";
@@ -1583,16 +1583,19 @@ async function measureKilo() {
 async function pluginActivity(dir) {
   const path = join(dir, ".kilo", "token-optimizer-log.jsonl");
   if (!existsSync(path)) return null;
-  const out = { blocked: 0, compacted: 0, charsSaved: 0 };
+  const out = { blocked: 0, compacted: 0, charsSaved: 0, readsWidened: 0, readsDeduped: 0, lockfileReadsBlocked: 0 };
   for (const line of (await readFile(path, "utf8")).split("\n")) {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line);
       if (e.kind === "blocked") out.blocked++;
-      if (e.kind === "compacted") {
-        out.compacted++;
+      if (e.kind === "compacted" || e.kind === "read-deduped") {
+        if (e.kind === "compacted") out.compacted++;
+        else out.readsDeduped++;
         out.charsSaved += Math.max(0, (e.beforeChars || 0) - (e.afterChars || 0));
       }
+      if (e.kind === "read-widened") out.readsWidened++;
+      if (e.kind === "lockfile-read-blocked") out.lockfileReadsBlocked++;
     } catch {}
   }
   return out;
@@ -1646,7 +1649,9 @@ async function measure() {
   }
   if (r.kiloPlugin.installed) {
     const a = r.kiloPlugin.activity;
-    log(a ? `kilo plugin: blocked ${a.blocked} install/build/dev commands; compacted ${a.compacted} outputs, ~${fmt(estTokens(a.charsSaved))} tokens removed before the model saw them` : "kilo plugin: installed, no activity recorded yet (reload the agent window)");
+    log(a
+      ? `kilo plugin: blocked ${a.blocked} install/build/dev commands; compacted ${a.compacted} outputs; skipped ${a.readsDeduped} repeat reads; widened ${a.readsWidened} small reads; blocked ${a.lockfileReadsBlocked} lock file reads; ~${fmt(estTokens(a.charsSaved))} tokens removed before the model saw them`
+      : "kilo plugin: installed, no activity recorded yet (reload the agent window)");
   }
   if (r.alwaysLoadedEstTokens > 2000) log("action=entry point is over ~8KB; slim it (it is re-sent on every turn)");
   log("For a real before/after number: measure --kilo <before-id> <after-id> (Kilo Code), or measure --session <before.jsonl> --compare <after.jsonl>");

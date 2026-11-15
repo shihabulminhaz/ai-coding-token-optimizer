@@ -137,8 +137,8 @@ test("v2.4: measure suggests ignoring dump folders and reports plugin activity",
   ].join("\n") + "\n");
   r = JSON.parse((await run(["measure", dir, "--json"])).stdout);
   assert.deepEqual(r.ignoreCandidates, []);
-  assert.deepEqual(r.kiloPlugin.activity, { blocked: 1, compacted: 1, charsSaved: 36000 });
-  assert.match((await run(["measure", dir])).stdout, /blocked 1 install\/build\/dev commands; compacted 1 outputs, ~9,000 tokens removed/);
+  assert.deepEqual(r.kiloPlugin.activity, { blocked: 1, compacted: 1, charsSaved: 36000, readsWidened: 0, readsDeduped: 0, lockfileReadsBlocked: 0 });
+  assert.match((await run(["measure", dir])).stdout, /blocked 1 install\/build\/dev commands; compacted 1 outputs; skipped 0 repeat reads; widened 0 small reads; blocked 0 lock file reads; ~9,000 tokens removed/);
 }));
 
 test("v2.4: auth map ignores non-auth 'provider' files; database map lists all tables from types", () => withProject(async (dir) => {
