@@ -37,7 +37,7 @@ const withSpeed = args.includes("--with-speed");
 const withRules = args.includes("--with-rules");
 const withKiloPlugin = args.includes("--with-kilo-plugin");
 
-const VERSION = "2.5.0";
+const VERSION = "2.5.1";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";

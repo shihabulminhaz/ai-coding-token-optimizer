@@ -207,6 +207,8 @@ test("v2.4: measure --kilo lists and compares sessions from a Kilo database", as
     assert.match(list, /^ses_B .*after\nses_A .*before/m);
     const json = JSON.parse((await run(["measure", "--kilo", "ses_A", "ses_B", "--db", dbPath, "--json"])).stdout);
     assert.equal(json[0].totalTokens, 1110);
+    assert.equal(json[0].firstTurnContext, 1100);
+    assert.equal(json[0].lastTurnContext, 1100);
     assert.equal(json[0].wallSeconds, 60);
     assert.deepEqual(json[0].tools, { read: { calls: 2, outputEstTokens: 200 } });
     assert.deepEqual(json[0].rereads, [{ file: "E:\\p\\src\\Orders.tsx", times: 2 }]);

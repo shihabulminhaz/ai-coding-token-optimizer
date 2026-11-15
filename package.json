@@ -1,6 +1,6 @@
 {
   "name": "ai-coding-token-optimizer",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "Universal installer for the AI Coding Token Optimizer",
   "type": "module",
   "bin": {

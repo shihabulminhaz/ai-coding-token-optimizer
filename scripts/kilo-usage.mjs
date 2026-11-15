@@ -88,6 +88,8 @@ function collect(node, acc, seen) {
       acc.cacheWrite += cacheWrite;
       acc.cost += n(node.cost);
       acc.turns++;
+      const created = toMs(node.time?.created);
+      if (created !== undefined) acc.contexts.push([created, input + cacheRead + cacheWrite]);
       const model = node.modelID || node.model?.modelID;
       if (typeof model === "string") acc.models.add(model);
     }
@@ -109,7 +111,7 @@ function collect(node, acc, seen) {
 }
 
 export function sessionUsage({ db, tables }, id) {
-  const acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0, first: Infinity, last: -Infinity, models: new Set(), tools: {}, reads: new Map() };
+  const acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0, first: Infinity, last: -Infinity, models: new Set(), tools: {}, reads: new Map(), contexts: [] };
   const seen = new Set();
   let rows = 0;
   for (const t of tables) {
@@ -143,6 +145,9 @@ export function sessionUsage({ db, tables }, id) {
     cost: Math.round(acc.cost * 10000) / 10000,
     wallSeconds: Number.isFinite(acc.first) && acc.last > acc.first ? Math.round((acc.last - acc.first) / 1000) : null,
     tokensPerTurn: acc.turns ? Math.round(total / acc.turns) : 0,
+    // Context sent on the first model call = fixed overhead (system prompt, tool schemas, rules, MCP).
+    firstTurnContext: acc.contexts.length ? acc.contexts.sort((a, b) => a[0] - b[0])[0][1] : null,
+    lastTurnContext: acc.contexts.length ? acc.contexts.sort((a, b) => a[0] - b[0])[acc.contexts.length - 1][1] : null,
     tools: Object.fromEntries(
       Object.entries(acc.tools)
         .sort((x, y) => y[1].outputChars - x[1].outputChars)
@@ -176,7 +181,7 @@ const pct = (a, b) => (typeof a !== "number" || typeof b !== "number" || !a ? ""
 
 export function formatComparison(results) {
   const out = [];
-  const keys = [["turns", "turns"], ["input tokens", "inputTokens"], ["cache-read tokens", "cacheReadTokens"], ["cache-write tokens", "cacheWriteTokens"], ["output tokens", "outputTokens"], ["total tokens", "totalTokens"], ["tokens per turn", "tokensPerTurn"], ["cost", "cost"], ["wall time (s)", "wallSeconds"]];
+  const keys = [["turns", "turns"], ["input tokens", "inputTokens"], ["cache-read tokens", "cacheReadTokens"], ["cache-write tokens", "cacheWriteTokens"], ["output tokens", "outputTokens"], ["total tokens", "totalTokens"], ["tokens per turn", "tokensPerTurn"], ["first-turn context", "firstTurnContext"], ["last-turn context", "lastTurnContext"], ["cost", "cost"], ["wall time (s)", "wallSeconds"]];
   const base = results[0];
   out.push("".padEnd(20) + results.map((r) => String(r.session).slice(0, 18).padStart(22)).join(""));
   out.push("model".padEnd(20) + results.map((r) => (r.models || []).join(",").slice(0, 20).padStart(22)).join(""));
