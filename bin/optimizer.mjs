@@ -37,7 +37,7 @@ const withSpeed = args.includes("--with-speed");
 const withRules = args.includes("--with-rules");
 const withKiloPlugin = args.includes("--with-kilo-plugin");
 
-const VERSION = "2.4.0";
+const VERSION = "2.4.1";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";
@@ -1406,8 +1406,10 @@ async function measureStatic(dir) {
   // Ignore candidates: top-level folders whose large files are dumps/fingerprints/logs, not source.
   const dumpRe = /\.(sql|txt|log|csv|tsv|dump|bak|jsonl)$/i;
   const byTop = new Map();
+  // Schema sources are not dumps: migrations, seeds and ORM/database folders stay readable.
+  const schemaSourceRe = /(^|\/)(migrations?|seeds?|prisma|drizzle)(\/|$)|^(supabase|db|database)\//i;
   for (const f of large) {
-    if (!dumpRe.test(f.file)) continue;
+    if (!dumpRe.test(f.file) || schemaSourceRe.test(f.file)) continue;
     const parts = f.file.split("/");
     const key = parts.length > 2 && parts[0] === "docs" ? parts.slice(0, -1).join("/") : parts[0];
     if (parts.length === 1) continue;

@@ -216,3 +216,14 @@ test("v2.4: measure --kilo lists and compares sessions from a Kilo database", as
     assert.match(text, /re-read files in run 1: src\/Orders\.tsx x2/);
   });
 });
+
+test("v2.4.1: migrations and schema folders are never suggested for ignoring", () => withProject(async (dir) => {
+  await mkdir(join(dir, "supabase", "migrations"), { recursive: true });
+  await mkdir(join(dir, "prisma", "migrations", "001"), { recursive: true });
+  await mkdir(join(dir, "dumps"), { recursive: true });
+  for (let i = 0; i < 3; i++) await writeFile(join(dir, "supabase", "migrations", `00${i}.sql`), "CREATE TABLE t (id int);\n".repeat(12000));
+  await writeFile(join(dir, "prisma", "migrations", "001", "migration.sql"), "CREATE TABLE t (id int);\n".repeat(12000));
+  await writeFile(join(dir, "dumps", "prod.sql"), "INSERT INTO t VALUES (1);\n".repeat(12000));
+  const r = JSON.parse((await run(["measure", dir, "--json"])).stdout);
+  assert.deepEqual(r.ignoreCandidates.map((c) => c.dir), ["dumps/"]);
+}));
