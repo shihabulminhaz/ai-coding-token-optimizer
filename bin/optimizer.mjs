@@ -36,8 +36,9 @@ const jsonOut = args.includes("--json");
 const withSpeed = args.includes("--with-speed");
 const withRules = args.includes("--with-rules");
 const withKiloPlugin = args.includes("--with-kilo-plugin");
+const withIgnore = args.includes("--with-ignore");
 
-const VERSION = "2.5.1";
+const VERSION = "2.5.2";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";
@@ -174,7 +175,7 @@ async function profile(dir) {
   await assertTargetDirectory(dir);
   const files = await walk(dir);
   // Exclude optimizer-owned files so re-running doesn't inflate count (determinism)
-  const ownedPrefixes = ["docs/map/", ".ai-coding-token-optimizer.json"];
+  const ownedPrefixes = ["docs/map/", ".ai-coding-token-optimizer.json", ".kilocodeignore"];
   let filtered = files.filter((p) => {
     const rel = relative(dir, p).replaceAll(sep, "/");
     if (ownedPrefixes.some((pre) => rel === pre || rel.startsWith(pre))) return false;
@@ -465,18 +466,12 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
   }
   if (namesSet.has("supabase/config.toml")) evidence.supabase.configPath = "supabase/config.toml";
 
-  // Routes: Next.js filesystem routes — build paired records directly (no independent sort/zip)
-  // Pages Router: only pages/* is canonical. src/pages/* is only a route if the project proves it
-  // (either pagesDir config or src/pages exists AND pages/ does not). sample-app and most Next.js use pages/.
+  // Routes: Next.js filesystem routes vs Vite/React Router SPA pages
+  const isNextJs = evidence.stacks.includes("Next.js");
+  const hasReactRouter = /"react-router(?:-dom)?"/.test(pkgText);
   const hasCanonicalPages = E.some((p) => p.startsWith("pages/") && /\.(tsx|ts|js|jsx)$/.test(p));
   const hasSrcPages = E.some((p) => p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p));
-  // Guard: treat src/pages as routes only if no canonical pages/ exists (monorepo custom) or explicit next.config pagesDir
-  let treatSrcPagesAsRoutes = false;
-  if (hasSrcPages && !hasCanonicalPages) treatSrcPagesAsRoutes = true;
-  // Also check next.config for pagesDir hint (bounded read)
-  if (hasSrcPages && hasCanonicalPages) {
-    treatSrcPagesAsRoutes = false; // canonical wins, do not duplicate src/pages as routes
-  }
+  const treatSrcPagesAsNextRoutes = isNextJs && hasSrcPages && !hasCanonicalPages;
   const pagesCandidates = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
     if (isExcludedPrefix(p) || p.startsWith(".kilo/worktrees/")) return false;
@@ -484,7 +479,7 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
       if (isNextSpecialPagesFile(p)) return false;
       return true;
     }
-    if (treatSrcPagesAsRoutes && p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p)) {
+    if (treatSrcPagesAsNextRoutes && p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p)) {
       if (isNextSpecialPagesFile(p.replace("src/pages/", "pages/"))) return false;
       return true;
     }
@@ -505,7 +500,36 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
     return { file: f, route };
   });
   const appPairs = appCandidates.map((f) => ({ file: f, route: routeFromAppFile(f).route }));
-  const allPairs = [...pagesPairs, ...appPairs].sort((a, b) => a.route.localeCompare(b.route) || a.file.localeCompare(b.file));
+  let allPairs = [...pagesPairs, ...appPairs].sort((a, b) => a.route.localeCompare(b.route) || a.file.localeCompare(b.file));
+  evidence.routingKind = "Next.js filesystem routing";
+  // Vite / React Router SPA: do not mislabel src/pages/* as Next.js filesystem routes.
+  if (!isNextJs && !allPairs.length && (hasSrcPages || hasReactRouter)) {
+    evidence.routingKind = hasReactRouter ? "React Router (Vite/SPA)" : "Vite/React page components";
+    const routerEntry = ["src/App.tsx", "src/App.jsx", "src/routes.tsx", "src/router.tsx"].find((c) => namesSet.has(c));
+    const spaPairs = [];
+    if (routerEntry) {
+      const appTxt = await safeReadSnippet(join(dir, routerEntry), 64000);
+      const seenPaths = new Set();
+      for (const m of appTxt.matchAll(/<Route\b[^>]*\bpath=["']([^"']+)["'][^;]*?(?:\/>|<\/Route>)/g)) {
+        const routePath = m[1];
+        if (!routePath || seenPaths.has(routePath)) continue;
+        seenPaths.add(routePath);
+        const compMatch = m[0].match(/element=\{\s*<([A-Z][A-Za-z0-9_]*)\b|Component=\{([A-Z][A-Za-z0-9_]*)\}/);
+        const compName = compMatch ? (compMatch[1] || compMatch[2]) : null;
+        const matchedFile = compName
+          ? E.find((p) => p.startsWith("src/pages/") && new RegExp(`/${compName}\\.(tsx|ts|jsx|js)$`).test(p))
+          : null;
+        spaPairs.push({ route: routePath, file: matchedFile || routerEntry });
+      }
+    }
+    if (spaPairs.length) {
+      allPairs = spaPairs.sort((a, b) => a.route.localeCompare(b.route) || a.file.localeCompare(b.file));
+    } else if (hasSrcPages) {
+      allPairs = E.filter((p) => p.startsWith("src/pages/") && /\.(tsx|ts|jsx|js)$/.test(p) && !/\.test\./.test(p))
+        .sort()
+        .map((f) => ({ route: `(SPA page; see ${routerEntry || "router"})`, file: f }));
+    }
+  }
   evidence.routeFiles = allPairs.map((x) => x.file);
   evidence.routes = allPairs.map((x) => x.route);
   // Keep evidence._routePairs for deterministic ROUTES table without re-zipping
@@ -723,7 +747,8 @@ function buildProductMap(p, evidence, entryName) {
   if (evidence.routeFiles.length) {
     lines.push("## Routes (verified)");
     lines.push("");
-    lines.push(`- Route files: ${evidence.routeFiles.length} (Next.js filesystem routing; special files _app/_document/404/500/_error excluded)`);
+    const kind = evidence.routingKind || "Next.js filesystem routing";
+    lines.push(`- Route entries: ${evidence.routeFiles.length} (${kind})`);
     const pairs = evidence._routePairs || evidence.routeFiles.map((f, i) => ({ file: f, route: evidence.routes[i] }));
     const toShow = pairs.slice(0, 12);
     for (const { file, route } of toShow) lines.push(`- \`${file}\` → \`${route}\``);
@@ -920,9 +945,10 @@ function buildRoutesMap(evidence) {
   lines.push("");
   lines.push("<!-- Managed navigation index; update only meaningful paths. -->");
   lines.push("");
-  lines.push(`> Route files: ${evidence.routeFiles.length} (Next.js filesystem routing)`);
+  const kind = evidence.routingKind || "Next.js filesystem routing";
+  lines.push(`> Route entries: ${evidence.routeFiles.length} (${kind})`);
   lines.push("");
-  lines.push("Source wins over this map. Route → file mapping (verified by filesystem scan).");
+  lines.push("Source wins over this map. Route → file mapping (verified by scan).");
   lines.push("");
   lines.push("| Route | File |");
   lines.push("|---|---|");
@@ -932,8 +958,10 @@ function buildRoutesMap(evidence) {
   for (const { route, file } of toShow) lines.push(`| \`${route}\` | \`${file}\` |`);
   if (pairs.length > 40) lines.push(`| … +${pairs.length - 40} more | (truncated) |`);
   lines.push("");
-  lines.push("- Dynamic: `[id]` → `:id`, `[...slug]` → `*`. Special files `_app/_document/_error/404/500` excluded from routes.");
-  lines.push("");
+  if (kind.startsWith("Next.js")) {
+    lines.push("- Dynamic: `[id]` → `:id`, `[...slug]` → `*`. Special files `_app/_document/_error/404/500` excluded from routes.");
+    lines.push("");
+  }
   if (evidence.auth.protectedRoutes.length) {
     lines.push("## Protected");
     lines.push("");
@@ -1076,6 +1104,7 @@ async function init() {
   const modifiedEntries = new Set(previous?.modifiedEntries || []);
   const existingAgents = existsSync(join(target, "AGENTS.md"));
   const existingClaude = existsSync(join(target, "CLAUDE.md"));
+  const existingGemini = existsSync(join(target, "GEMINI.md"));
 
   // Which area maps this run generates (also listed in the entry block for large projects).
   const isLarge = p.size === "large" || p.monorepo;
@@ -1097,7 +1126,8 @@ async function init() {
   const options = {
     speed: withSpeed || Boolean(previous?.options?.speed),
     rules: withRules || Boolean(previous?.options?.rules),
-    kiloPlugin: withKiloPlugin || Boolean(previous?.options?.kiloPlugin)
+    kiloPlugin: withKiloPlugin || Boolean(previous?.options?.kiloPlugin),
+    ignore: withIgnore || Boolean(previous?.options?.ignore)
   };
   const fullBlock = buildEntryBlock(p, options, evidence);
   const pointerBlock = [
@@ -1113,11 +1143,29 @@ async function init() {
     installerCreated(rel)
       ? refreshCreatedEntry(join(target, rel), block, createdState)
       : modifyEntry(join(target, rel), block, modifiedEntries);
+  const isCompactAgentsPointer = async (rel) => {
+    try {
+      const txt = (await readFile(join(target, rel), "utf8")).trim();
+      return txt.length > 0 && txt.length <= 120 && !txt.includes("\n") && txt.includes("AGENTS.md") && !txt.includes(markerStart);
+    } catch {
+      return false;
+    }
+  };
   if (existingAgents) {
     await applyEntry("AGENTS.md", fullBlock);
     if (existingClaude) await applyEntry("CLAUDE.md", pointerBlock);
+    if (existingGemini) {
+      if (await isCompactAgentsPointer("GEMINI.md")) {
+        log("Preserved compact GEMINI.md pointer to AGENTS.md.");
+      } else {
+        await applyEntry("GEMINI.md", pointerBlock);
+      }
+    }
   } else if (existingClaude) {
     await applyEntry("CLAUDE.md", fullBlock);
+    if (existingGemini) await applyEntry("GEMINI.md", pointerBlock);
+  } else if (existingGemini) {
+    await applyEntry("GEMINI.md", fullBlock);
   } else {
     await writeIfMissing(join(target, "AGENTS.md"), fullBlock + "\n", created, createdState);
   }
@@ -1133,10 +1181,51 @@ async function init() {
   if (options.kiloPlugin) {
     const pluginText = await readFile(join(PACKAGE_ROOT, ...KILO_PLUGIN_SRC), "utf8");
     await upsertManagedFile(join(target, ...KILO_PLUGIN_DEST.split("/")), pluginText, created, createdState);
+    // Keep the plugin activity log out of git status.
+    const kiloGitignorePath = join(target, ".kilo", ".gitignore");
+    const logEntry = "token-optimizer-log.jsonl";
+    if (existsSync(kiloGitignorePath)) {
+      const currentGi = await readFile(kiloGitignorePath, "utf8");
+      const hasEntry = currentGi.split(/\r?\n/).some((l) => l.trim() === logEntry);
+      if (!hasEntry) {
+        if (!dryRun) {
+          const nextGi = currentGi.replace(/\s*$/, "") + "\n" + logEntry + "\n";
+          await writeFile(kiloGitignorePath, nextGi, "utf8");
+        }
+        log("Updated .kilo/.gitignore with token-optimizer-log.jsonl");
+      }
+    } else {
+      await upsertManagedFile(kiloGitignorePath, logEntry + "\n", created, createdState);
+    }
   } else if (existsSync(join(target, ".kilo")) || existsSync(join(target, ".kilocodeignore")) || existsSync(join(target, ".kilocode"))) {
-    log("hint: Kilo Code detected. Add --with-kilo-plugin to block installs/builds/dev servers and compact noisy command output.");
+    log("hint: Kilo Code detected. Add --with-kilo-plugin to block installs/dev servers and compact noisy command output.");
   }
-  const entryName = existsSync(join(target, "AGENTS.md")) ? "AGENTS.md" : "CLAUDE.md";
+  if (options.ignore) {
+    const NEVER_IGNORE_RE = /(^|\/)(supabase\/migrations|supabase\/functions|src\/types|src\/integrations\/supabase\/types\.ts|prisma|drizzle)(\/|$)/i;
+    const baseEntries = [
+      "# Managed by ai-coding-token-optimizer (never ignores supabase/migrations, supabase/functions, or src/types)",
+      "dist/",
+      "build/",
+      ".next/",
+      "coverage/",
+      "*.log",
+      "package-lock.json",
+      "bun.lock",
+      "bun.lockb",
+      "yarn.lock",
+      "pnpm-lock.yaml",
+      "deno.lock"
+    ];
+    const stats = await measureStatic(target);
+    for (const c of stats.ignoreCandidates || []) {
+      if (c.dir && !NEVER_IGNORE_RE.test(c.dir) && !baseEntries.includes(c.dir)) {
+        baseEntries.push(c.dir);
+      }
+    }
+    const ignoreContent = baseEntries.join("\n") + "\n";
+    await upsertManagedFile(join(target, ".kilocodeignore"), ignoreContent, created, createdState);
+  }
+  const entryName = existsSync(join(target, "AGENTS.md")) ? "AGENTS.md" : existsSync(join(target, "CLAUDE.md")) ? "CLAUDE.md" : "GEMINI.md";
 
   // PRODUCT.md: always for medium/large/monorepo; also if no existing product but we have evidence for large, still generate
   const productMapPath = join(target, "docs", "map", "PRODUCT.md");
@@ -1370,7 +1459,7 @@ async function uninstall() {
 }
 /* ---------- measure ---------- */
 const TEXT_EXT = /\.(md|mdx|txt|js|jsx|mjs|cjs|ts|tsx|json|py|php|rb|go|rs|java|kt|cs|c|h|cpp|hpp|swift|vue|svelte|astro|html|css|scss|sass|less|liquid|twig|sql|sh|ya?ml|toml|graphql|prisma)$/i;
-const LOCK_FILES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "composer.lock", "Cargo.lock", "poetry.lock", "bun.lockb"]);
+const LOCK_FILES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "composer.lock", "Cargo.lock", "poetry.lock", "bun.lock", "bun.lockb", "deno.lock"]);
 // Rough estimate only: ~4 bytes per token for code/English. Real tokenizers differ by model.
 function estTokens(bytes) {
   return Math.round(bytes / 4);
@@ -1379,7 +1468,7 @@ async function measureStatic(dir) {
   const files = await walk(dir);
   const m = await readManifest(join(dir, ".ai-coding-token-optimizer.json")).catch(() => null);
   const entries = [];
-  for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+  for (const name of ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]) {
     const path = join(dir, name);
     if (existsSync(path)) entries.push({ file: name, bytes: (await stat(path)).size });
   }
@@ -1416,9 +1505,12 @@ async function measureStatic(dir) {
   const dumpRe = /\.(sql|txt|log|csv|tsv|dump|bak|jsonl)$/i;
   const byTop = new Map();
   // Schema sources are not dumps: migrations, seeds and ORM/database folders stay readable.
-  const schemaSourceRe = /(^|\/)(migrations?|seeds?|prisma|drizzle)(\/|$)|^(supabase|db|database)\//i;
+  // Non-SQL dumps under docs/ (e.g. docs/migration/fingerprints/*.txt) remain valid ignore candidates.
+  const schemaSourceRe = /(^|\/)(migrations|seeds?|prisma|drizzle)(\/|$)|^(supabase|db|database)\//i;
   for (const f of large) {
-    if (!dumpRe.test(f.file) || schemaSourceRe.test(f.file)) continue;
+    if (!dumpRe.test(f.file)) continue;
+    const isDocsNonSqlDump = f.file.startsWith("docs/") && !/\.sql$/i.test(f.file);
+    if (!isDocsNonSqlDump && schemaSourceRe.test(f.file)) continue;
     const parts = f.file.split("/");
     const key = parts.length > 2 && parts[0] === "docs" ? parts.slice(0, -1).join("/") : parts[0];
     if (parts.length === 1) continue;
@@ -1674,7 +1766,7 @@ async function main() {
   else {
     console.log(`AI Coding Token Optimizer ${VERSION}
 Usage:
-  npx ai-coding-token-optimizer init [path] [--dry-run] [--with-rules] [--with-speed] [--with-kilo-plugin]
+  npx ai-coding-token-optimizer init [path] [--dry-run] [--with-rules] [--with-speed] [--with-kilo-plugin] [--with-ignore]
   npx ai-coding-token-optimizer profile [path]
   npx ai-coding-token-optimizer doctor [path]
   npx ai-coding-token-optimizer measure [path] [--json]

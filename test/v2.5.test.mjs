@@ -72,7 +72,7 @@ test("v2.5: no dedupe after the file changes, after many tool calls, across sess
     const later = new Date(Date.now() + 5000);
     await utimes(join(t.dir, "src", "Orders.tsx"), later, later); // edited
     assert.match((await t.call("read", r)).output, /^TEXT/);
-    for (let i = 0; i < 7; i++) await t.call("grep", { pattern: "x" });
+    for (let i = 0; i < 13; i++) await t.call("grep", { pattern: "x" });
     assert.match((await t.call("read", r)).output, /^TEXT/, "older than the recent-calls window: may be pruned, so send it");
     await t.call("read", r, "s2");
     assert.match((await t.call("read", r, "s3")).output, /^TEXT/, "other session");
