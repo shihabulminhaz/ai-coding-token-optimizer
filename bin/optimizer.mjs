@@ -41,8 +41,10 @@ const VERSION = "2.5.1";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";
-const RUNTIME_RULES = ["large-file-guard.md", "terminal-output.md", "duplicate-read.md", "context-checkpoint.md"];
+const RUNTIME_RULES = ["large-file-guard.md", "terminal-output.md", "duplicate-read.md", "context-checkpoint.md", "browser-check.md"];
 const SPEED_RULES = ["parallel-worktrees.md"];
+const BROWSER_CHECK_SRC = ["scripts", "browser-check.mjs"];
+const BROWSER_CHECK_DEST = "docs/map/scripts/browser-check.mjs";
 // Kilo Code / OpenCode load every .js/.ts file in the project plugin folder at start.
 const KILO_PLUGIN_SRC = ["plugins", "kilo", "ai-coding-token-optimizer.js"];
 const KILO_PLUGIN_DEST = ".kilo/plugin/ai-coding-token-optimizer.js";
@@ -1048,7 +1050,10 @@ function buildEntryBlock(p, options, evidence) {
     const areas = ["DATABASE", "AUTH", "ROUTES", "API", "OPERATIONS"].filter((n) => evidence?.mapsPlanned?.includes(n));
     if (areas.length) lines.push(`Area maps: docs/map/{${areas.join(",")}}.md - open only the one the task touches.`);
   }
-  if (options.rules) lines.push(`On-demand rules (open only when the trigger applies): ${RULES_DIR}/ - large files, noisy output, rereads, long tasks.`);
+  if (options.rules) {
+    lines.push(`On-demand rules (open only when the trigger applies): ${RULES_DIR}/ - large files, noisy output, rereads, long tasks.`);
+    lines.push(`UI/form verification: run ${BROWSER_CHECK_DEST} per ${RULES_DIR}/browser-check.md (<=10 lines; interactive browser tools off by default).`);
+  }
   if (options.speed) lines.push(`Large task with independent parts: read ${RULES_DIR}/parallel-worktrees.md before starting.`);
   lines.push(markerEnd);
   return lines.join("\n");
@@ -1120,6 +1125,10 @@ async function init() {
   for (const name of ruleNames) {
     const ruleText = await readFile(join(PACKAGE_ROOT, "rules", "optional", name), "utf8");
     await upsertManagedFile(join(target, ...RULES_DIR.split("/"), name), ruleText, created, createdState);
+  }
+  if (options.rules) {
+    const helperText = await readFile(join(PACKAGE_ROOT, ...BROWSER_CHECK_SRC), "utf8");
+    await upsertManagedFile(join(target, ...BROWSER_CHECK_DEST.split("/")), helperText, created, createdState);
   }
   if (options.kiloPlugin) {
     const pluginText = await readFile(join(PACKAGE_ROOT, ...KILO_PLUGIN_SRC), "utf8");
