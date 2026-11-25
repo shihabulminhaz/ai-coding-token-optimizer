@@ -2,19 +2,20 @@
 // Loaded automatically from .kilo/plugin/ at agent start. Restart/reload the agent after changes.
 //
 // Shell (bash) tool:
-//   1. Blocks package installs, full builds and dev servers. These were the largest measured waste:
-//      they add many turns and huge output, and every later turn re-sends that context.
+//   1. Blocks package installs and dev servers (full builds are allowed by default; create
+//      .kilo/block-build to opt into blocking builds).
 //   2. Compacts long command output: strips ANSI codes, collapses repeated lines, keeps the head,
 //      the tail and error-looking lines from the middle.
 // Read tool (read guard):
 //   3. Widens very small line ranges to 250 lines, so a large file is not walked in many slices.
-//   4. When an unchanged file range is read again within the last few tool calls, returns a short
+//   4. When an unchanged file range is read again within the last 12 tool calls, returns a short
 //      note instead of the same text. Reading the same range again right after the note returns the
 //      full text, so the agent can never get stuck. Tracking resets when the session is compacted.
 //   5. Refuses whole-file reads of lock files (search them instead).
 // It never changes files and never touches edit/search tools.
 //
 // Allow a blocked command for one task: create the empty file .kilo/allow-install (delete it after).
+// Opt into blocking build commands: create .kilo/block-build.
 // Turn compaction off: create .kilo/no-compact. Turn the read guard off: create .kilo/no-read-guard.
 // Disable everything: delete this file.
 // Activity (numbers only, no output text) is appended to .kilo/token-optimizer-log.jsonl.
@@ -25,10 +26,12 @@ import { isAbsolute, join, resolve } from "node:path";
 const BLOCK_RULES = [
   { re: /\b(npm|pnpm|yarn|bun|cnpm)(\.cmd|\.exe)?\s+(install|i|ci|add|update|upgrade)\b/i, why: "package install" },
   { re: /\bnpx\s+--yes\s+npm\b|\bcorepack\s+install\b/i, why: "package install" },
-  { re: /\b(npm|pnpm|yarn|bun)(\.cmd|\.exe)?\s+(run\s+)?build\b/i, why: "full build" },
-  { re: /\b(npx(\.cmd)?\s+)?(next|vite|nuxt|astro|remix|ng|turbo)\s+build\b/i, why: "full build" },
   { re: /\b(npm|pnpm|yarn|bun)(\.cmd|\.exe)?\s+(run\s+)?(dev|start|serve|preview)\b/i, why: "dev server (never exits)" },
   { re: /\b(npx\s+)?(next|vite|nuxt|astro)\s+(dev|start|preview)\b/i, why: "dev server (never exits)" }
+];
+const BUILD_BLOCK_RULES = [
+  { re: /\b(npm|pnpm|yarn|bun)(\.cmd|\.exe)?\s+(run\s+)?build\b/i, why: "full build" },
+  { re: /\b(npx(\.cmd)?\s+)?(next|vite|nuxt|astro|remix|ng|turbo)\s+build\b/i, why: "full build" }
 ];
 const MAX_LINES = 80;
 const HEAD = 25;
@@ -37,16 +40,19 @@ const MAX_MIDDLE_HITS = 30;
 const SIGNAL = /\b(error|err!|fail(ed|ure)?|exception|cannot|could not|not found|undefined|warning|panic|traceback|assert)\b|✖|✗|×|\bTS\d{4}\b|:\d+:\d+/i;
 const READ_MIN_LINES = 250;
 const READ_DEFAULT_LINES = 2000; // OpenCode/Kilo read tool default when no limit is given
-const DEDUPE_WITHIN_CALLS = 6; // tool calls; older output may already be pruned from context
+const DEDUPE_WITHIN_CALLS = 12; // tool calls; covers a read->grep->edit->test cycle before context pruning
 const DEDUPE_WITHIN_MS = 10 * 60 * 1000;
 const MIN_DEDUPE_CHARS = 1500;
-const LOCK_FILE = /(^|[\\/])(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock)$/i;
+const LOCK_FILE = /(^|[\\/])(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|deno\.lock|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock)$/i;
 // eslint-disable-next-line no-control-regex
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
-function blockedReason(command) {
+function blockedReason(command, { blockBuild = false } = {}) {
   if (typeof command !== "string") return null;
   for (const rule of BLOCK_RULES) if (rule.re.test(command)) return rule.why;
+  if (blockBuild) {
+    for (const rule of BUILD_BLOCK_RULES) if (rule.re.test(command)) return rule.why;
+  }
   return null;
 }
 
@@ -143,7 +149,7 @@ export const AiCodingTokenOptimizer = async ({ directory } = {}) => {
       }
       if (input?.tool !== "bash") return;
       const command = output?.args?.command;
-      const why = blockedReason(command);
+      const why = blockedReason(command, { blockBuild: existsSync(join(kiloDir, "block-build")) });
       if (!why || existsSync(join(kiloDir, "allow-install"))) return;
       await record({ kind: "blocked", why, session: input.sessionID });
       throw new Error(

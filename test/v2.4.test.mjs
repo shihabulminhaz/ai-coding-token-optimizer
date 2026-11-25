@@ -73,16 +73,15 @@ test("v2.4: kilo plugin exports exactly one plugin function", async () => {
   assert.equal(typeof mod.AiCodingTokenOptimizer, "function");
 });
 
-test("v2.4: kilo plugin blocks installs/builds/dev servers, honours the allow file, and logs numbers only", () => withProject(async (dir) => {
+test("v2.4: kilo plugin blocks installs/dev servers (build opt-in), honours the allow file, and logs numbers only", () => withProject(async (dir) => {
   const { AiCodingTokenOptimizer: P } = await import(pathToFileURL(join(process.cwd(), "plugins", "kilo", "ai-coding-token-optimizer.js")).href);
   const hooks = await P({ directory: dir });
   const before = (command, tool = "bash") => hooks["tool.execute.before"]({ tool, sessionID: "s1" }, { args: { command } });
-  for (const cmd of ["npm install", "npm i lodash", "npm ci", "pnpm add zod", "yarn install", "bun install", "npm run build", "npx next build", "next build", "npm run dev", "npx vite", "pnpm dev", "npm --prefix x install", "npm.cmd install", "cd web && npm.cmd run build", "npx.cmd next build"]) {
-    if (cmd === "npx vite" || cmd === "npm --prefix x install") continue; // not matched by design (no subcommand) / covered below
+  for (const cmd of ["npm install", "npm i lodash", "npm ci", "pnpm add zod", "yarn install", "bun install", "npm run dev", "pnpm dev", "npm.cmd install"]) {
     await assert.rejects(before(cmd), /Blocked by ai-coding-token-optimizer/, cmd);
   }
-  for (const cmd of ["npx tsc --noEmit", "npx eslint src/pages/Orders.tsx", "git status", "node --test", "npm test", "npm.cmd test", "npm run lint", "npm init -y", "npm info react", "grep -n install README.md"]) {
-    await before(cmd); // allowed
+  for (const cmd of ["npm run build", "npx next build", "next build", "npx tsc --noEmit", "npx eslint src/pages/Orders.tsx", "git status", "node --test", "npm test", "npm.cmd test", "npm run lint", "npm init -y", "npm info react", "grep -n install README.md"]) {
+    await before(cmd); // allowed by default
   }
   await before("npm install", "read"); // non-bash tools are never touched
   await mkdir(join(dir, ".kilo"), { recursive: true });
