@@ -1,23 +1,61 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, stat, writeFile, rm } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdir, readFile, readdir, rmdir, stat, writeFile, rm } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
 
 const args = process.argv.slice(2);
 const command = args[0] || "help";
-const positionalPath = args.slice(1).find((a) => !a.startsWith("-"));
+// Flags that take a value ("--flag value" or "--flag=value"); their values are never the target path.
+const VALUE_FLAGS = new Set(["--session", "--compare", "--db", "--dir", "--max"]);
+function parseArgs(list) {
+  const positional = [];
+  const values = {};
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    const eq = a.indexOf("=");
+    if (a.startsWith("--") && eq > 0 && VALUE_FLAGS.has(a.slice(0, eq))) {
+      values[a.slice(0, eq)] = a.slice(eq + 1);
+    } else if (VALUE_FLAGS.has(a)) {
+      values[a] = list[i + 1];
+      i++;
+    } else if (!a.startsWith("-")) {
+      positional.push(a);
+    }
+  }
+  return { positional, values };
+}
+const parsed = parseArgs(args.slice(1));
+const positionalPath = parsed.positional[0];
 const target = resolve(positionalPath || process.cwd());
 const yes = args.includes("--yes");
 const dryRun = args.includes("--dry-run");
+const jsonOut = args.includes("--json");
+const withSpeed = args.includes("--with-speed");
+const withRules = args.includes("--with-rules");
+const withKiloPlugin = args.includes("--with-kilo-plugin");
+const withIgnore = args.includes("--with-ignore");
 
-const VERSION = "2.2.0";
+const VERSION = "2.5.2";
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// Optional rule files copied into the target only on explicit opt-in.
+const RULES_DIR = "docs/map/rules";
+const RUNTIME_RULES = ["large-file-guard.md", "terminal-output.md", "duplicate-read.md", "context-checkpoint.md", "browser-check.md"];
+const SPEED_RULES = ["parallel-worktrees.md"];
+const BROWSER_CHECK_SRC = ["scripts", "browser-check.mjs"];
+const BROWSER_CHECK_DEST = "docs/map/scripts/browser-check.mjs";
+// Kilo Code / OpenCode load every .js/.ts file in the project plugin folder at start.
+const KILO_PLUGIN_SRC = ["plugins", "kilo", "ai-coding-token-optimizer.js"];
+const KILO_PLUGIN_DEST = ".kilo/plugin/ai-coding-token-optimizer.js";
 const markerStart = "<!-- ai-coding-token-optimizer:start -->";
 const markerEnd = "<!-- ai-coding-token-optimizer:end -->";
 const EXCLUDED_DIRS = new Set([
   ".git", "node_modules", "dist", "build", ".next", "coverage", ".turbo",
-  ".venv", "vendor", "__pycache__", ".parcel-cache", ".output", "out", "storage", "tmp"
+  ".venv", "vendor", "__pycache__", ".parcel-cache", ".output", "out", "storage", "tmp",
+  // Agent state folders: never project source, and the Kilo plugin writes its log here.
+  ".kilo", ".kilocode", ".opencode"
 ]);
 // Noise prefixes: never emit evidence from these subtrees but do not exclude real source.
 // walk() still traverses them briefly, scanEvidence filters them; EXCLUDED_PREFIXES handles .kilo/worktrees
@@ -31,8 +69,6 @@ const EXCLUDED_PREFIXES = [
   ".turbo/",
   "coverage/",
 ];
-// Some top-level dirs are noise dirs themselves (.kilo's worktrees contents are entirely excluded)
-const NOISE_TOP_DIRS = new Set([".kilo"]);
 
 /* ---------- basic helpers (preserved from v2.1) ---------- */
 function sha256(value) {
@@ -139,7 +175,7 @@ async function profile(dir) {
   await assertTargetDirectory(dir);
   const files = await walk(dir);
   // Exclude optimizer-owned files so re-running doesn't inflate count (determinism)
-  const ownedPrefixes = ["docs/map/", ".ai-coding-token-optimizer.json"];
+  const ownedPrefixes = ["docs/map/", ".ai-coding-token-optimizer.json", ".kilocodeignore"];
   let filtered = files.filter((p) => {
     const rel = relative(dir, p).replaceAll(sep, "/");
     if (ownedPrefixes.some((pre) => rel === pre || rel.startsWith(pre))) return false;
@@ -150,8 +186,9 @@ async function profile(dir) {
   if (existsSync(agentsPath)) {
     try {
       const txt = await readFile(agentsPath, "utf8");
-      const optimizerBlock = [markerStart, "# AI Coding Token Optimizer", "Search first; read only the smallest useful context; preserve project rules.", "For files over 250 lines, use a focused range before expanding. Run the narrowest relevant check.", "Maps are navigation hints, not source-of-truth. Source/config/schema wins.", markerEnd].join("\n");
-      if (txt.trim() === optimizerBlock.trim() || txt.trim() === (optimizerBlock + "\n").trim()) {
+      // Pure optimizer block (any option variant): nothing outside the markers.
+      const body = txt.trim();
+      if (body.startsWith(markerStart) && body.endsWith(markerEnd) && body.indexOf(markerEnd) === body.length - markerEnd.length) {
         filtered = filtered.filter((p) => relative(dir, p).replaceAll(sep, "/") !== "AGENTS.md");
       }
     } catch {}
@@ -209,15 +246,34 @@ function removeMarkedBlock(current) {
   const next = [before, after].filter(Boolean).join("\n\n");
   return { changed: true, content: next ? next + "\n" : "" };
 }
+/** Replace the existing marked block in place (used when install options change the block). */
+function replaceMarkedBlock(current, block) {
+  const start = current.indexOf(markerStart);
+  const end = current.indexOf(markerEnd);
+  if (start < 0 || end < start) return { changed: false, content: current };
+  const next = current.slice(0, start) + block + current.slice(end + markerEnd.length);
+  return { changed: next !== current, content: next };
+}
 async function modifyEntry(path, block, modifiedEntries, pointerOnly = false) {
   const current = await readFile(path, "utf8");
-  const result = appendBlock(current, block);
+  const result = current.includes(markerStart) ? replaceMarkedBlock(current, block) : appendBlock(current, block);
   if (result.changed) {
     if (!dryRun) await writeFile(path, result.content, "utf8");
     const rel = relative(target, path).replaceAll(sep, "/");
     modifiedEntries.add(rel);
     log(`Updated existing ${rel}.`);
   }
+}
+/** Entry file created by the installer: refresh its block, keeping the stored hash in sync while pristine. */
+async function refreshCreatedEntry(path, block, createdState) {
+  const rel = relative(target, path).replaceAll(sep, "/");
+  const current = await readFile(path, "utf8");
+  const result = replaceMarkedBlock(current, block);
+  if (!result.changed) return;
+  const wasPristine = createdState[rel]?.sha256 === sha256(current);
+  if (!dryRun) await writeFile(path, result.content, "utf8");
+  if (wasPristine) createdState[rel] = { sha256: sha256(result.content) };
+  log(`Updated ${rel}`);
 }
 
 /* ---------- v2.2: evidence-based helpers ---------- */
@@ -410,18 +466,12 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
   }
   if (namesSet.has("supabase/config.toml")) evidence.supabase.configPath = "supabase/config.toml";
 
-  // Routes: Next.js filesystem routes — build paired records directly (no independent sort/zip)
-  // Pages Router: only pages/* is canonical. src/pages/* is only a route if the project proves it
-  // (either pagesDir config or src/pages exists AND pages/ does not). sample-app and most Next.js use pages/.
+  // Routes: Next.js filesystem routes vs Vite/React Router SPA pages
+  const isNextJs = evidence.stacks.includes("Next.js");
+  const hasReactRouter = /"react-router(?:-dom)?"/.test(pkgText);
   const hasCanonicalPages = E.some((p) => p.startsWith("pages/") && /\.(tsx|ts|js|jsx)$/.test(p));
   const hasSrcPages = E.some((p) => p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p));
-  // Guard: treat src/pages as routes only if no canonical pages/ exists (monorepo custom) or explicit next.config pagesDir
-  let treatSrcPagesAsRoutes = false;
-  if (hasSrcPages && !hasCanonicalPages) treatSrcPagesAsRoutes = true;
-  // Also check next.config for pagesDir hint (bounded read)
-  if (hasSrcPages && hasCanonicalPages) {
-    treatSrcPagesAsRoutes = false; // canonical wins, do not duplicate src/pages as routes
-  }
+  const treatSrcPagesAsNextRoutes = isNextJs && hasSrcPages && !hasCanonicalPages;
   const pagesCandidates = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
     if (isExcludedPrefix(p) || p.startsWith(".kilo/worktrees/")) return false;
@@ -429,7 +479,7 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
       if (isNextSpecialPagesFile(p)) return false;
       return true;
     }
-    if (treatSrcPagesAsRoutes && p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p)) {
+    if (treatSrcPagesAsNextRoutes && p.startsWith("src/pages/") && /\.(tsx|ts|js|jsx)$/.test(p)) {
       if (isNextSpecialPagesFile(p.replace("src/pages/", "pages/"))) return false;
       return true;
     }
@@ -450,7 +500,36 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
     return { file: f, route };
   });
   const appPairs = appCandidates.map((f) => ({ file: f, route: routeFromAppFile(f).route }));
-  const allPairs = [...pagesPairs, ...appPairs].sort((a, b) => a.route.localeCompare(b.route) || a.file.localeCompare(b.file));
+  let allPairs = [...pagesPairs, ...appPairs].sort((a, b) => a.route.localeCompare(b.route) || a.file.localeCompare(b.file));
+  evidence.routingKind = "Next.js filesystem routing";
+  // Vite / React Router SPA: do not mislabel src/pages/* as Next.js filesystem routes.
+  if (!isNextJs && !allPairs.length && (hasSrcPages || hasReactRouter)) {
+    evidence.routingKind = hasReactRouter ? "React Router (Vite/SPA)" : "Vite/React page components";
+    const routerEntry = ["src/App.tsx", "src/App.jsx", "src/routes.tsx", "src/router.tsx"].find((c) => namesSet.has(c));
+    const spaPairs = [];
+    if (routerEntry) {
+      const appTxt = await safeReadSnippet(join(dir, routerEntry), 64000);
+      const seenPaths = new Set();
+      for (const m of appTxt.matchAll(/<Route\b[^>]*\bpath=["']([^"']+)["'][^;]*?(?:\/>|<\/Route>)/g)) {
+        const routePath = m[1];
+        if (!routePath || seenPaths.has(routePath)) continue;
+        seenPaths.add(routePath);
+        const compMatch = m[0].match(/element=\{\s*<([A-Z][A-Za-z0-9_]*)\b|Component=\{([A-Z][A-Za-z0-9_]*)\}/);
+        const compName = compMatch ? (compMatch[1] || compMatch[2]) : null;
+        const matchedFile = compName
+          ? E.find((p) => p.startsWith("src/pages/") && new RegExp(`/${compName}\\.(tsx|ts|jsx|js)$`).test(p))
+          : null;
+        spaPairs.push({ route: routePath, file: matchedFile || routerEntry });
+      }
+    }
+    if (spaPairs.length) {
+      allPairs = spaPairs.sort((a, b) => a.route.localeCompare(b.route) || a.file.localeCompare(b.file));
+    } else if (hasSrcPages) {
+      allPairs = E.filter((p) => p.startsWith("src/pages/") && /\.(tsx|ts|jsx|js)$/.test(p) && !/\.test\./.test(p))
+        .sort()
+        .map((f) => ({ route: `(SPA page; see ${routerEntry || "router"})`, file: f }));
+    }
+  }
   evidence.routeFiles = allPairs.map((x) => x.file);
   evidence.routes = allPairs.map((x) => x.route);
   // Keep evidence._routePairs for deterministic ROUTES table without re-zipping
@@ -504,7 +583,11 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
 
   evidence.auth.providers = E.filter((p) => {
     const l = p.toLowerCase();
-    return l.includes("supabase") && (l.includes("client") || l.includes("provider") || l.includes("auth")) && /\.(ts|js)$/.test(p);
+    if (!l.includes("supabase") || !/\.(ts|js)$/.test(p)) return false;
+    const authNamed = /auth/.test(l);
+    // Edge functions and shared helpers are auth evidence only when auth-named (not ai-provider, domain-provider).
+    if (l.startsWith("supabase/functions/")) return authNamed;
+    return authNamed || /(^|\/)client\.(ts|js)$/.test(l);
   }).sort();
 
   // Role defs / helpers: sniff limited files for role helpers
@@ -558,9 +641,10 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
 
   // DB tables: extract from supabase types or migrations (bounded)
   if (evidence.supabase.typesPath && !isSensitiveRelPath(evidence.supabase.typesPath)) {
-    const txt = await safeReadSnippet(join(dir, evidence.supabase.typesPath), 12000);
-    // Try to extract table names: look for pattern like "TableName": {
+    const txt = await safeReadSnippet(join(dir, evidence.supabase.typesPath), 1_500_000);
+    // Table/view names: `name: { Row: {` inside the generated Database type.
     const tableMatches = [...txt.matchAll(/"?(\w+)"?\s*:\s*\{\s*Row:/g)].map((m) => m[1]);
+    evidence.db.tablesFromTypes = tableMatches.length > 0;
     if (tableMatches.length) {
       evidence.db.tables = sortedUnique(tableMatches.map((n) => n.trim()).filter(Boolean));
     }
@@ -663,7 +747,8 @@ function buildProductMap(p, evidence, entryName) {
   if (evidence.routeFiles.length) {
     lines.push("## Routes (verified)");
     lines.push("");
-    lines.push(`- Route files: ${evidence.routeFiles.length} (Next.js filesystem routing; special files _app/_document/404/500/_error excluded)`);
+    const kind = evidence.routingKind || "Next.js filesystem routing";
+    lines.push(`- Route entries: ${evidence.routeFiles.length} (${kind})`);
     const pairs = evidence._routePairs || evidence.routeFiles.map((f, i) => ({ file: f, route: evidence.routes[i] }));
     const toShow = pairs.slice(0, 12);
     for (const { file, route } of toShow) lines.push(`- \`${file}\` → \`${route}\``);
@@ -716,11 +801,13 @@ function buildDatabaseMap(evidence) {
   if (evidence.db.tables.length) {
     lines.push("## Tables / Types (bounded evidence sample — not full schema; verify in migrations/types)");
     lines.push("");
-    const tables = capList(evidence.db.tables.filter((t) => !t.startsWith("type:")), 30);
+    const tables = capList(evidence.db.tables.filter((t) => !t.startsWith("type:")), 80);
     const types = evidence.db.tables.filter((t) => t.startsWith("type:"));
-    if (tables.length) lines.push(`- Tables (sample): ${tables.join(", ")}`);
+    if (tables.length) lines.push(`- ${evidence.db.tablesFromTypes ? "Tables/views (from types)" : "Tables (sample)"}: ${tables.join(", ")}`);
     if (types.length) lines.push(`- Types: ${types.map((t) => t.replace("type:", "")).join(", ")}`);
-    lines.push(`- Extracted from first ${Math.min(4, evidence.supabase.migrationFiles.length)} migration(s) / types; inspect all \`${evidence.supabase.migrationsDir}/\` for completeness.`);
+    lines.push(evidence.db.tablesFromTypes
+      ? `- Extracted from \`${evidence.supabase.typesPath}\`; regenerate types after schema changes.`
+      : `- Extracted from first ${Math.min(4, evidence.supabase.migrationFiles.length)} migration(s); inspect all \`${evidence.supabase.migrationsDir}/\` for completeness.`);
     lines.push("");
   } else if (evidence.supabase.migrationFiles.length) {
     lines.push("## Tables");
@@ -858,9 +945,10 @@ function buildRoutesMap(evidence) {
   lines.push("");
   lines.push("<!-- Managed navigation index; update only meaningful paths. -->");
   lines.push("");
-  lines.push(`> Route files: ${evidence.routeFiles.length} (Next.js filesystem routing)`);
+  const kind = evidence.routingKind || "Next.js filesystem routing";
+  lines.push(`> Route entries: ${evidence.routeFiles.length} (${kind})`);
   lines.push("");
-  lines.push("Source wins over this map. Route → file mapping (verified by filesystem scan).");
+  lines.push("Source wins over this map. Route → file mapping (verified by scan).");
   lines.push("");
   lines.push("| Route | File |");
   lines.push("|---|---|");
@@ -870,8 +958,10 @@ function buildRoutesMap(evidence) {
   for (const { route, file } of toShow) lines.push(`| \`${route}\` | \`${file}\` |`);
   if (pairs.length > 40) lines.push(`| … +${pairs.length - 40} more | (truncated) |`);
   lines.push("");
-  lines.push("- Dynamic: `[id]` → `:id`, `[...slug]` → `*`. Special files `_app/_document/_error/404/500` excluded from routes.");
-  lines.push("");
+  if (kind.startsWith("Next.js")) {
+    lines.push("- Dynamic: `[id]` → `:id`, `[...slug]` → `*`. Special files `_app/_document/_error/404/500` excluded from routes.");
+    lines.push("");
+  }
   if (evidence.auth.protectedRoutes.length) {
     lines.push("## Protected");
     lines.push("");
@@ -969,6 +1059,34 @@ async function upsertManagedFile(absPath, newContent, created, createdState) {
   return false;
 }
 
+/** Entry block, sized to the project. Every line here is re-sent on every agent turn, so keep it short. */
+function buildEntryBlock(p, options, evidence) {
+  const large = p.size === "large" || p.monorepo;
+  const lines = [
+    markerStart,
+    "# AI Coding Token Optimizer",
+    "Every turn re-sends the whole conversation, so fewer turns and less tool output save the most.",
+    "Search first; read only what the task needs. Batch independent reads and searches into one step.",
+    "For a large file, locate the symbol, then read one generous range (200-400 lines) instead of many small slices. Never re-read content already in context.",
+    "Do not run package installs, a full build or a dev server unless the user asks; if a check fails because something is missing, stop and report it.",
+    "Run the narrowest check (typecheck/lint/tests for changed files); pipe or filter long output."
+  ];
+  if (p.size !== "small" || p.monorepo) {
+    lines.push("If the task does not name files, start from docs/map/PRODUCT.md. Maps are hints; source/config/schema wins.");
+  }
+  if (large) {
+    const areas = ["DATABASE", "AUTH", "ROUTES", "API", "OPERATIONS"].filter((n) => evidence?.mapsPlanned?.includes(n));
+    if (areas.length) lines.push(`Area maps: docs/map/{${areas.join(",")}}.md - open only the one the task touches.`);
+  }
+  if (options.rules) {
+    lines.push(`On-demand rules (open only when the trigger applies): ${RULES_DIR}/ - large files, noisy output, rereads, long tasks.`);
+    lines.push(`UI/form verification: run ${BROWSER_CHECK_DEST} per ${RULES_DIR}/browser-check.md (<=10 lines; interactive browser tools off by default).`);
+  }
+  if (options.speed) lines.push(`Large task with independent parts: read ${RULES_DIR}/parallel-worktrees.md before starting.`);
+  lines.push(markerEnd);
+  return lines.join("\n");
+}
+
 async function init() {
   await assertTargetDirectory(target);
   const p = await profile(target);
@@ -986,15 +1104,32 @@ async function init() {
   const modifiedEntries = new Set(previous?.modifiedEntries || []);
   const existingAgents = existsSync(join(target, "AGENTS.md"));
   const existingClaude = existsSync(join(target, "CLAUDE.md"));
+  const existingGemini = existsSync(join(target, "GEMINI.md"));
 
-  const fullBlock = [
-    markerStart,
-    "# AI Coding Token Optimizer",
-    "Search first; read only the smallest useful context; preserve project rules.",
-    "For files over 250 lines, use a focused range before expanding. Run the narrowest relevant check.",
-    "Maps are navigation hints, not source-of-truth. Source/config/schema wins.",
-    markerEnd
-  ].join("\n");
+  // Which area maps this run generates (also listed in the entry block for large projects).
+  const isLarge = p.size === "large" || p.monorepo;
+  const shouldHaveDb = Boolean(evidence.supabase.migrationsDir || evidence.db.tables.length || evidence.supabase.clientPath || evidence.supabase.functions.length);
+  const shouldHaveAuth = Boolean(evidence.auth.hooks.length || evidence.auth.entryPoints.length || evidence.auth.protectedRoutes.length || evidence.auth.roleDefs.length || evidence.auth.providers.length) || Boolean(p.auth);
+  const shouldHaveOps = Boolean(evidence.operations.workflows.length || evidence.operations.dockerfiles.length || p.operations);
+  const apiTotal = evidence.api.supabaseFunctions.length + evidence.api.apiRoutes.length;
+  const shouldHaveRoutes = isLarge && evidence.routeFiles.length >= 10;
+  const shouldHaveApi = isLarge && apiTotal >= 5;
+  evidence.mapsPlanned = [
+    ...(shouldHaveDb ? ["DATABASE"] : []),
+    ...(shouldHaveAuth ? ["AUTH"] : []),
+    ...(shouldHaveRoutes ? ["ROUTES"] : []),
+    ...(shouldHaveApi ? ["API"] : []),
+    ...(shouldHaveOps ? ["OPERATIONS"] : [])
+  ];
+
+  // Opt-in options persist across re-runs so the entry block does not flip when a flag is omitted later.
+  const options = {
+    speed: withSpeed || Boolean(previous?.options?.speed),
+    rules: withRules || Boolean(previous?.options?.rules),
+    kiloPlugin: withKiloPlugin || Boolean(previous?.options?.kiloPlugin),
+    ignore: withIgnore || Boolean(previous?.options?.ignore)
+  };
+  const fullBlock = buildEntryBlock(p, options, evidence);
   const pointerBlock = [
     markerStart,
     "# AI Coding Token Optimizer",
@@ -1002,15 +1137,95 @@ async function init() {
     markerEnd
   ].join("\n");
 
+  // An entry file the installer created itself is tracked in `created` (hash-managed), not `modifiedEntries`.
+  const installerCreated = (rel) => created.has(rel) && !modifiedEntries.has(rel);
+  const applyEntry = (rel, block) =>
+    installerCreated(rel)
+      ? refreshCreatedEntry(join(target, rel), block, createdState)
+      : modifyEntry(join(target, rel), block, modifiedEntries);
+  const isCompactAgentsPointer = async (rel) => {
+    try {
+      const txt = (await readFile(join(target, rel), "utf8")).trim();
+      return txt.length > 0 && txt.length <= 120 && !txt.includes("\n") && txt.includes("AGENTS.md") && !txt.includes(markerStart);
+    } catch {
+      return false;
+    }
+  };
   if (existingAgents) {
-    await modifyEntry(join(target, "AGENTS.md"), fullBlock, modifiedEntries);
-    if (existingClaude) await modifyEntry(join(target, "CLAUDE.md"), pointerBlock, modifiedEntries);
+    await applyEntry("AGENTS.md", fullBlock);
+    if (existingClaude) await applyEntry("CLAUDE.md", pointerBlock);
+    if (existingGemini) {
+      if (await isCompactAgentsPointer("GEMINI.md")) {
+        log("Preserved compact GEMINI.md pointer to AGENTS.md.");
+      } else {
+        await applyEntry("GEMINI.md", pointerBlock);
+      }
+    }
   } else if (existingClaude) {
-    await modifyEntry(join(target, "CLAUDE.md"), fullBlock, modifiedEntries);
+    await applyEntry("CLAUDE.md", fullBlock);
+    if (existingGemini) await applyEntry("GEMINI.md", pointerBlock);
+  } else if (existingGemini) {
+    await applyEntry("GEMINI.md", fullBlock);
   } else {
     await writeIfMissing(join(target, "AGENTS.md"), fullBlock + "\n", created, createdState);
   }
-  const entryName = existsSync(join(target, "AGENTS.md")) ? "AGENTS.md" : "CLAUDE.md";
+  const ruleNames = [...(options.rules ? RUNTIME_RULES : []), ...(options.speed ? SPEED_RULES : [])];
+  for (const name of ruleNames) {
+    const ruleText = await readFile(join(PACKAGE_ROOT, "rules", "optional", name), "utf8");
+    await upsertManagedFile(join(target, ...RULES_DIR.split("/"), name), ruleText, created, createdState);
+  }
+  if (options.rules) {
+    const helperText = await readFile(join(PACKAGE_ROOT, ...BROWSER_CHECK_SRC), "utf8");
+    await upsertManagedFile(join(target, ...BROWSER_CHECK_DEST.split("/")), helperText, created, createdState);
+  }
+  if (options.kiloPlugin) {
+    const pluginText = await readFile(join(PACKAGE_ROOT, ...KILO_PLUGIN_SRC), "utf8");
+    await upsertManagedFile(join(target, ...KILO_PLUGIN_DEST.split("/")), pluginText, created, createdState);
+    // Keep the plugin activity log out of git status.
+    const kiloGitignorePath = join(target, ".kilo", ".gitignore");
+    const logEntry = "token-optimizer-log.jsonl";
+    if (existsSync(kiloGitignorePath)) {
+      const currentGi = await readFile(kiloGitignorePath, "utf8");
+      const hasEntry = currentGi.split(/\r?\n/).some((l) => l.trim() === logEntry);
+      if (!hasEntry) {
+        if (!dryRun) {
+          const nextGi = currentGi.replace(/\s*$/, "") + "\n" + logEntry + "\n";
+          await writeFile(kiloGitignorePath, nextGi, "utf8");
+        }
+        log("Updated .kilo/.gitignore with token-optimizer-log.jsonl");
+      }
+    } else {
+      await upsertManagedFile(kiloGitignorePath, logEntry + "\n", created, createdState);
+    }
+  } else if (existsSync(join(target, ".kilo")) || existsSync(join(target, ".kilocodeignore")) || existsSync(join(target, ".kilocode"))) {
+    log("hint: Kilo Code detected. Add --with-kilo-plugin to block installs/dev servers and compact noisy command output.");
+  }
+  if (options.ignore) {
+    const NEVER_IGNORE_RE = /(^|\/)(supabase\/migrations|supabase\/functions|src\/types|src\/integrations\/supabase\/types\.ts|prisma|drizzle)(\/|$)/i;
+    const baseEntries = [
+      "# Managed by ai-coding-token-optimizer (never ignores supabase/migrations, supabase/functions, or src/types)",
+      "dist/",
+      "build/",
+      ".next/",
+      "coverage/",
+      "*.log",
+      "package-lock.json",
+      "bun.lock",
+      "bun.lockb",
+      "yarn.lock",
+      "pnpm-lock.yaml",
+      "deno.lock"
+    ];
+    const stats = await measureStatic(target);
+    for (const c of stats.ignoreCandidates || []) {
+      if (c.dir && !NEVER_IGNORE_RE.test(c.dir) && !baseEntries.includes(c.dir)) {
+        baseEntries.push(c.dir);
+      }
+    }
+    const ignoreContent = baseEntries.join("\n") + "\n";
+    await upsertManagedFile(join(target, ".kilocodeignore"), ignoreContent, created, createdState);
+  }
+  const entryName = existsSync(join(target, "AGENTS.md")) ? "AGENTS.md" : existsSync(join(target, "CLAUDE.md")) ? "CLAUDE.md" : "GEMINI.md";
 
   // PRODUCT.md: always for medium/large/monorepo; also if no existing product but we have evidence for large, still generate
   const productMapPath = join(target, "docs", "map", "PRODUCT.md");
@@ -1042,19 +1257,16 @@ async function init() {
 
   // Domain maps: evidence-based, not just has() boolean
   // DATABASE.md if we have migrations or tables or supabase client
-  const shouldHaveDb = Boolean(evidence.supabase.migrationsDir || evidence.db.tables.length || evidence.supabase.clientPath || evidence.supabase.functions.length);
   if (shouldHaveDb) {
     const dbContent = buildDatabaseMap(evidence);
     await upsertManagedFile(join(target, "docs", "map", "DATABASE.md"), dbContent, created, createdState);
   }
   // AUTH.md if we have auth hooks, entry points, protected routes, or role defs
-  const shouldHaveAuth = Boolean(evidence.auth.hooks.length || evidence.auth.entryPoints.length || evidence.auth.protectedRoutes.length || evidence.auth.roleDefs.length || evidence.auth.providers.length);
-  if (shouldHaveAuth || p.auth) {
+  if (shouldHaveAuth) {
     const authContent = buildAuthMap(evidence);
     await upsertManagedFile(join(target, "docs", "map", "AUTH.md"), authContent, created, createdState);
   }
   // OPERATIONS.md if workflows/docker or large with vercel etc.
-  const shouldHaveOps = Boolean(evidence.operations.workflows.length || evidence.operations.dockerfiles.length || p.operations);
   if (shouldHaveOps) {
     // Build a compact operations map (reuse previous placeholder if no detail, but now with evidence)
     let opsContent;
@@ -1092,13 +1304,11 @@ async function init() {
   }
 
   // New for large: ROUTES.md and API.md when meaningful
-  const isLarge = p.size === "large" || p.monorepo;
-  if (isLarge && evidence.routeFiles.length >= 10) {
+  if (shouldHaveRoutes) {
     const routesContent = buildRoutesMap(evidence);
     await upsertManagedFile(join(target, "docs", "map", "ROUTES.md"), routesContent, created, createdState);
   }
-  const apiTotal = evidence.api.supabaseFunctions.length + evidence.api.apiRoutes.length;
-  if (isLarge && apiTotal >= 5) {
+  if (shouldHaveApi) {
     const apiContent = buildApiMap(evidence);
     await upsertManagedFile(join(target, "docs", "map", "API.md"), apiContent, created, createdState);
   }
@@ -1110,6 +1320,7 @@ async function init() {
     createdState,
     modifiedEntries: [...modifiedEntries].sort(),
     entry: entryName,
+    options,
     profile: p,
     evidence: {
       stacks: evidence.stacks,
@@ -1153,8 +1364,21 @@ async function doctor() {
   log(`entry_bytes=${entryBytes} profile_drift=${staleProfile}`);
   if (missing.length) missing.forEach((x) => log(`missing=${x}`));
   if (unsafe.length) unsafe.forEach((x) => log(`unsafe_manifest_path=${x}`));
+  log(`options=${JSON.stringify(m.options || {})}`);
+  if (m.options?.kiloPlugin) log(`kilo_plugin=${existsSync(join(target, ...KILO_PLUGIN_DEST.split("/"))) ? "present" : "missing"}`);
   if (entryBytes > 8192) log("action=consider entry-point slimming");
   if (staleProfile) log("action=consider re-running init");
+  // A tracked entry file is restored to its committed version by `git checkout .` / `git stash`.
+  if (m.entry && existsSync(join(target, ".git"))) {
+    try {
+      execFileSync("git", ["ls-files", "--error-unmatch", "--", m.entry], { cwd: target, stdio: "ignore" });
+      execFileSync("git", ["diff", "--quiet", "--", m.entry], { cwd: target, stdio: "ignore" });
+    } catch (e) {
+      if (e?.status === 1 && !e.message?.includes("error-unmatch")) {
+        log(`warning=${m.entry} is tracked by git and differs from the committed version; \`git checkout .\` will bring back the old rules. Commit it, or untrack it with \`git rm --cached ${m.entry}\`.`);
+      }
+    }
+  }
 }
 
 async function uninstallCreatedFile(rel, state) {
@@ -1213,20 +1437,342 @@ async function uninstall() {
     const cleaned = removeMarkedBlock(current);
     if (cleaned.changed) await writeFile(path, cleaned.content, "utf8");
   }
+  // Remove directories the uninstall left empty (deepest first); rmdir refuses non-empty ones, so user files are safe.
+  const emptyCandidates = new Set();
+  for (const rel of m.managed || []) {
+    if (!safeManifestPath(rel)) continue;
+    const parts = rel.replaceAll("\\", "/").split("/").slice(0, -1);
+    while (parts.length) {
+      emptyCandidates.add(parts.join("/"));
+      parts.pop();
+    }
+  }
+  // Agent-owned folders are never removed, even when empty (Kilo/OpenCode keep config and state there).
+  for (const keep of [".kilo", ".kilocode", ".opencode"]) emptyCandidates.delete(keep);
+  for (const rel of [...emptyCandidates].sort((x, y) => y.split("/").length - x.split("/").length)) {
+    try {
+      await rmdir(join(target, rel));
+    } catch {}
+  }
   await rm(manifestPath, { force: true });
   log("uninstalled: removed only installer-managed files/blocks");
+}
+/* ---------- measure ---------- */
+const TEXT_EXT = /\.(md|mdx|txt|js|jsx|mjs|cjs|ts|tsx|json|py|php|rb|go|rs|java|kt|cs|c|h|cpp|hpp|swift|vue|svelte|astro|html|css|scss|sass|less|liquid|twig|sql|sh|ya?ml|toml|graphql|prisma)$/i;
+const LOCK_FILES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "composer.lock", "Cargo.lock", "poetry.lock", "bun.lock", "bun.lockb", "deno.lock"]);
+// Rough estimate only: ~4 bytes per token for code/English. Real tokenizers differ by model.
+function estTokens(bytes) {
+  return Math.round(bytes / 4);
+}
+async function measureStatic(dir) {
+  const files = await walk(dir);
+  const m = await readManifest(join(dir, ".ai-coding-token-optimizer.json")).catch(() => null);
+  const entries = [];
+  for (const name of ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]) {
+    const path = join(dir, name);
+    if (existsSync(path)) entries.push({ file: name, bytes: (await stat(path)).size });
+  }
+  let sourceBytes = 0;
+  let sourceFiles = 0;
+  let mapBytes = 0;
+  let mapFiles = 0;
+  const large = [];
+  for (const abs of files) {
+    const rel = relative(dir, abs).replaceAll(sep, "/");
+    const base = rel.split("/").pop();
+    if (isExcludedPrefix(rel) || isSensitiveRelPath(rel) || LOCK_FILES.has(base) || !TEXT_EXT.test(base)) continue;
+    let info;
+    try {
+      info = await stat(abs);
+    } catch {
+      continue;
+    }
+    if (info.size > 2 * 1024 * 1024) continue; // generated/minified blobs are not agent reading material
+    if (rel.startsWith("docs/map/")) {
+      mapBytes += info.size;
+      mapFiles++;
+      continue;
+    }
+    sourceBytes += info.size;
+    sourceFiles++;
+    if (info.size >= 6000) {
+      const lines = (await readFile(abs, "utf8")).split("\n").length;
+      if (lines > 250) large.push({ file: rel, lines, bytes: info.size });
+    }
+  }
+  large.sort((a, b) => b.bytes - a.bytes);
+  // Ignore candidates: top-level folders whose large files are dumps/fingerprints/logs, not source.
+  const dumpRe = /\.(sql|txt|log|csv|tsv|dump|bak|jsonl)$/i;
+  const byTop = new Map();
+  // Schema sources are not dumps: migrations, seeds and ORM/database folders stay readable.
+  // Non-SQL dumps under docs/ (e.g. docs/migration/fingerprints/*.txt) remain valid ignore candidates.
+  const schemaSourceRe = /(^|\/)(migrations|seeds?|prisma|drizzle)(\/|$)|^(supabase|db|database)\//i;
+  for (const f of large) {
+    if (!dumpRe.test(f.file)) continue;
+    const isDocsNonSqlDump = f.file.startsWith("docs/") && !/\.sql$/i.test(f.file);
+    if (!isDocsNonSqlDump && schemaSourceRe.test(f.file)) continue;
+    const parts = f.file.split("/");
+    const key = parts.length > 2 && parts[0] === "docs" ? parts.slice(0, -1).join("/") : parts[0];
+    if (parts.length === 1) continue;
+    const e = byTop.get(key) || { dir: key + "/", files: 0, bytes: 0 };
+    e.files++;
+    e.bytes += f.bytes;
+    byTop.set(key, e);
+  }
+  const ignoreFile = [".kilocodeignore", ".cursorignore", ".codeiumignore", ".aiignore"].find((n) => existsSync(join(dir, n)));
+  const ignoreText = ignoreFile ? await readFile(join(dir, ignoreFile), "utf8") : "";
+  const ignoreCandidates = [...byTop.values()]
+    .filter((e) => e.bytes >= 200_000)
+    .filter((e) => !ignoreText.split(/\r?\n/).some((l) => l.trim().replace(/\/$/, "") === e.dir.replace(/\/$/, "")))
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, 6)
+    .map((e) => ({ dir: e.dir, files: e.files, estTokens: estTokens(e.bytes) }));
+  const entryBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
+  const largeBytes = large.reduce((sum, f) => sum + f.bytes, 0);
+  // A focused read is ~160 lines; the saving is what a whole-file read would cost on top of that.
+  const focusedBytes = large.reduce((sum, f) => sum + Math.min(f.bytes, Math.round((f.bytes / f.lines) * 160)), 0);
+  return {
+    installed: Boolean(m),
+    entryFiles: entries.map((e) => ({ ...e, estTokens: estTokens(e.bytes) })),
+    alwaysLoadedEstTokens: estTokens(entryBytes),
+    maps: { files: mapFiles, estTokens: estTokens(mapBytes) },
+    source: { files: sourceFiles, estTokens: estTokens(sourceBytes) },
+    largeFiles: {
+      count: large.length,
+      wholeReadEstTokens: estTokens(largeBytes),
+      focusedReadEstTokens: estTokens(focusedBytes),
+      top: large.slice(0, 10).map((f) => ({ file: f.file, lines: f.lines, estTokens: estTokens(f.bytes) }))
+    },
+    ignoreFile: ignoreFile || null,
+    ignoreCandidates,
+    kiloPlugin: {
+      installed: existsSync(join(dir, ...KILO_PLUGIN_DEST.split("/"))),
+      activity: await pluginActivity(dir)
+    }
+  };
+}
+/** Collect token usage from an agent session log (JSONL or JSON). Reads numbers only, never message text. */
+function collectUsage(node, acc, seen) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectUsage(item, acc, seen);
+    return;
+  }
+  const stamp = (ts) => {
+    if (typeof ts !== "string" && typeof ts !== "number") return;
+    const t = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
+    if (Number.isFinite(t)) {
+      acc.first = Math.min(acc.first, t);
+      acc.last = Math.max(acc.last, t);
+    }
+  };
+  const ts = node.timestamp ?? node.created_at ?? node.time;
+  // OpenCode/Kilo exports use time: { created, completed } in epoch ms.
+  if (ts && typeof ts === "object" && !Array.isArray(ts)) {
+    stamp(ts.created);
+    stamp(ts.completed);
+  } else stamp(ts);
+  // OpenCode/Kilo export: assistant message info carries tokens { input, output, reasoning, cache: { read, write } }.
+  // step-finish parts repeat the same numbers per step, so only assistant-role nodes are counted.
+  const tk = node.tokens;
+  if (node.role === "assistant" && tk && typeof tk === "object" && !Array.isArray(tk) && !node.usage) {
+    const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const input = n(tk.input);
+    const output = n(tk.output) + n(tk.reasoning);
+    const cacheRead = n(tk.cache?.read);
+    const cacheWrite = n(tk.cache?.write);
+    const key = typeof node.id === "string" ? node.id : null;
+    if (input + output + cacheRead + cacheWrite > 0 && !(key && seen.has(key))) {
+      if (key) seen.add(key);
+      acc.input += input;
+      acc.output += output;
+      acc.cacheRead += cacheRead;
+      acc.cacheWrite += cacheWrite;
+      acc.turns++;
+    }
+  }
+  const u = node.usage;
+  if (u && typeof u === "object" && !Array.isArray(u)) {
+    const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const cacheRead = n(u.cache_read_input_tokens) || n(u.prompt_tokens_details?.cached_tokens) || n(u.cached_tokens);
+    const cacheWrite = n(u.cache_creation_input_tokens);
+    // Anthropic-style input_tokens excludes cache; OpenAI-style prompt_tokens includes cached tokens.
+    const input = "input_tokens" in u ? n(u.input_tokens) : Math.max(0, n(u.prompt_tokens) - cacheRead);
+    const output = "output_tokens" in u ? n(u.output_tokens) : n(u.completion_tokens);
+    const id = node.id ?? node.message_id ?? node.uuid;
+    const key = typeof id === "string" ? id : null;
+    // Some hosts log one line per content block with the same message id and identical usage.
+    if (input + output + cacheRead + cacheWrite > 0 && !(key && seen.has(key))) {
+      if (key) seen.add(key);
+      acc.input += input;
+      acc.output += output;
+      acc.cacheRead += cacheRead;
+      acc.cacheWrite += cacheWrite;
+      acc.turns++;
+    }
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "usage") continue;
+    if (v && typeof v === "object") collectUsage(v, acc, seen);
+  }
+}
+async function measureSession(file) {
+  if (!file) throw new Error("--session/--compare needs a file path");
+  const path = resolve(file);
+  let text;
+  try {
+    text = await readFile(path, "utf8");
+  } catch {
+    throw new Error(`Session log not found: ${path}`);
+  }
+  const acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, first: Infinity, last: -Infinity };
+  const seen = new Set();
+  let parsedAny = false;
+  try {
+    collectUsage(JSON.parse(text), acc, seen);
+    parsedAny = true;
+  } catch {
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        collectUsage(JSON.parse(line), acc, seen);
+        parsedAny = true;
+      } catch {}
+    }
+  }
+  if (!parsedAny) throw new Error(`Not a JSON/JSONL session log: ${path}`);
+  if (!acc.turns) throw new Error(`No token usage records found in: ${path}`);
+  const total = acc.input + acc.output + acc.cacheRead + acc.cacheWrite;
+  const seconds = Number.isFinite(acc.first) && acc.last > acc.first ? Math.round((acc.last - acc.first) / 1000) : null;
+  return {
+    turns: acc.turns,
+    inputTokens: acc.input,
+    cacheReadTokens: acc.cacheRead,
+    cacheWriteTokens: acc.cacheWrite,
+    outputTokens: acc.output,
+    totalTokens: total,
+    wallSeconds: seconds,
+    tokensPerTurn: Math.round(total / acc.turns)
+  };
+}
+function pct(before, after) {
+  if (!before) return "n/a";
+  const d = ((after - before) / before) * 100;
+  return `${d > 0 ? "+" : ""}${d.toFixed(1)}%`;
+}
+function fmt(n) {
+  return n === null || n === undefined ? "n/a" : n.toLocaleString("en-US");
+}
+async function measureKilo() {
+  const kilo = await import(pathToFileURL(join(PACKAGE_ROOT, "scripts", "kilo-usage.mjs")).href);
+  const handle = await kilo.openKiloDb(parsed.values["--db"] || kilo.defaultKiloDb());
+  try {
+    const ids = parsed.positional;
+    if (!ids.length || ids[0] === "list") {
+      const rows = kilo.listSessions(handle, { dirFilter: parsed.values["--dir"], max: Number(parsed.values["--max"] || 10) });
+      if (jsonOut) log(JSON.stringify(rows, null, 2));
+      else for (const r of rows) log(`${r.id}  ${r.when}  ${r.title}`);
+      if (!ids.length) log("Compare: measure --kilo <before-session-id> <after-session-id>");
+      return;
+    }
+    const results = ids.map((id) => kilo.sessionUsage(handle, id) || { session: id, error: "no rows for this session id" });
+    log(jsonOut ? JSON.stringify(results, null, 2) : kilo.formatComparison(results));
+  } finally {
+    handle.db.close();
+  }
+}
+async function pluginActivity(dir) {
+  const path = join(dir, ".kilo", "token-optimizer-log.jsonl");
+  if (!existsSync(path)) return null;
+  const out = { blocked: 0, compacted: 0, charsSaved: 0, readsWidened: 0, readsDeduped: 0, lockfileReadsBlocked: 0 };
+  for (const line of (await readFile(path, "utf8")).split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line);
+      if (e.kind === "blocked") out.blocked++;
+      if (e.kind === "compacted" || e.kind === "read-deduped") {
+        if (e.kind === "compacted") out.compacted++;
+        else out.readsDeduped++;
+        out.charsSaved += Math.max(0, (e.beforeChars || 0) - (e.afterChars || 0));
+      }
+      if (e.kind === "read-widened") out.readsWidened++;
+      if (e.kind === "lockfile-read-blocked") out.lockfileReadsBlocked++;
+    } catch {}
+  }
+  return out;
+}
+async function measure() {
+  if (args.includes("--kilo")) return measureKilo();
+  const sessionFile = parsed.values["--session"];
+  const compareFile = parsed.values["--compare"];
+  if ("--compare" in parsed.values && !("--session" in parsed.values)) throw new Error("--compare requires --session <before-log>");
+  if ("--session" in parsed.values) {
+    const before = await measureSession(sessionFile);
+    const after = "--compare" in parsed.values ? await measureSession(compareFile) : null;
+    if (jsonOut) {
+      log(JSON.stringify(after ? { before, after } : before, null, 2));
+      return;
+    }
+    const rows = [
+      ["turns", "turns"],
+      ["input tokens", "inputTokens"],
+      ["cache-read tokens", "cacheReadTokens"],
+      ["cache-write tokens", "cacheWriteTokens"],
+      ["output tokens", "outputTokens"],
+      ["total tokens", "totalTokens"],
+      ["tokens per turn", "tokensPerTurn"],
+      ["wall time (s)", "wallSeconds"]
+    ];
+    log(after ? "session comparison (measured from logs)" : "session usage (measured from log)");
+    for (const [label, key] of rows) {
+      if (after) log(`${label.padEnd(20)} ${fmt(before[key]).padStart(14)} -> ${fmt(after[key]).padStart(14)}  ${before[key] === null || after[key] === null ? "n/a" : pct(before[key], after[key])}`);
+      else log(`${label.padEnd(20)} ${fmt(before[key]).padStart(14)}`);
+    }
+    if (after) log("note: only compare runs of the same task on the same model; one pair is an anecdote, not a benchmark.");
+    return;
+  }
+  await assertTargetDirectory(target);
+  const r = await measureStatic(target);
+  if (jsonOut) {
+    log(JSON.stringify(r, null, 2));
+    return;
+  }
+  log(`static context estimate (~4 bytes/token; not a measured saving) installed=${r.installed}`);
+  for (const e of r.entryFiles) log(`entry ${e.file}: ${fmt(e.bytes)} bytes ~${fmt(e.estTokens)} tokens (re-sent every turn)`);
+  if (!r.entryFiles.length) log("entry: none (no AGENTS.md / CLAUDE.md)");
+  log(`maps: ${r.maps.files} files ~${fmt(r.maps.estTokens)} tokens (read on demand)`);
+  log(`source: ${r.source.files} text files ~${fmt(r.source.estTokens)} tokens`);
+  log(`large files (>250 lines): ${r.largeFiles.count}; whole-read ~${fmt(r.largeFiles.wholeReadEstTokens)} tokens vs focused-read ~${fmt(r.largeFiles.focusedReadEstTokens)} tokens`);
+  for (const f of r.largeFiles.top) log(`  ${f.file} (${f.lines} lines, ~${fmt(f.estTokens)} tokens)`);
+  if (r.ignoreCandidates.length) {
+    log(`ignore candidates (large dumps the agent never needs; add to ${r.ignoreFile || ".kilocodeignore or your agent's ignore file"}):`);
+    for (const c of r.ignoreCandidates) log(`  ${c.dir} (${c.files} files, ~${fmt(c.estTokens)} tokens)`);
+  }
+  if (r.kiloPlugin.installed) {
+    const a = r.kiloPlugin.activity;
+    log(a
+      ? `kilo plugin: blocked ${a.blocked} install/build/dev commands; compacted ${a.compacted} outputs; skipped ${a.readsDeduped} repeat reads; widened ${a.readsWidened} small reads; blocked ${a.lockfileReadsBlocked} lock file reads; ~${fmt(estTokens(a.charsSaved))} tokens removed before the model saw them`
+      : "kilo plugin: installed, no activity recorded yet (reload the agent window)");
+  }
+  if (r.alwaysLoadedEstTokens > 2000) log("action=entry point is over ~8KB; slim it (it is re-sent on every turn)");
+  log("For a real before/after number: measure --kilo <before-id> <after-id> (Kilo Code), or measure --session <before.jsonl> --compare <after.jsonl>");
 }
 async function main() {
   if (command === "init") await init();
   else if (command === "profile") log(JSON.stringify(await profile(target), null, 2));
   else if (command === "doctor") await doctor();
+  else if (command === "measure") await measure();
   else if (command === "uninstall") await uninstall();
   else {
     console.log(`AI Coding Token Optimizer ${VERSION}
 Usage:
-  npx ai-coding-token-optimizer init [path] [--dry-run]
+  npx ai-coding-token-optimizer init [path] [--dry-run] [--with-rules] [--with-speed] [--with-kilo-plugin] [--with-ignore]
   npx ai-coding-token-optimizer profile [path]
   npx ai-coding-token-optimizer doctor [path]
+  npx ai-coding-token-optimizer measure [path] [--json]
+  npx ai-coding-token-optimizer measure --session <log.jsonl> [--compare <log.jsonl>] [--json]
+  npx ai-coding-token-optimizer measure --kilo [list] [--dir <text>] [--max <n>] [--db <kilo.db>]
+  npx ai-coding-token-optimizer measure --kilo <before-session-id> <after-session-id> [--json]
   npx ai-coding-token-optimizer uninstall [path] --yes [--dry-run]
 `);
   }

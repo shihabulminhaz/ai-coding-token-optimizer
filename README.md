@@ -1,18 +1,30 @@
-# AI Coding Token Optimizer v2
+# AI Coding Token Optimizer v2.5
 
 Reusable guidance for reducing coding-agent context waste while preserving correctness.
 
-## What changed in v2
+## What changed in v2.4 (from a measured test)
+A before/after test on a real 960-file Next.js + Supabase project showed:
+- Cost is driven by **turns x context**, not by any single read: ~96% of tokens were cache reads of the re-sent conversation. Rules that make the agent read in many small slices add turns and cost more.
+- The largest saving came from the agent **not running `npm install`**: 44% fewer tokens and 2.7x faster on the same task.
+
+So v2.4:
+- rewrites the entry block: batch reads, one generous range for large files, no installs/builds/dev servers, filter long output; sized to small/medium/large projects;
+- adds an opt-in **Kilo Code / OpenCode plugin** (`--with-kilo-plugin`) that enforces the no-install rule and compacts noisy command output;
+- `measure` suggests folders to ignore, reports plugin activity, and reads Kilo sessions directly (`measure --kilo`) with a per-tool and re-read breakdown;
+- fixes AUTH/DATABASE map accuracy and warns when a tracked entry file will be reverted by `git checkout .`.
+
 V2 combines two complementary ideas:
 - **Entry-point economics:** keep always-loaded AGENTS.md / CLAUDE.md small and measurable.
-- **Runtime discipline:** search first, bound large-file reads, suppress repetitive terminal output, and avoid duplicate reads.
+- **Runtime discipline:** search first, batch reads, avoid many small slices, suppress repetitive terminal output, and avoid duplicate reads.
 
 The key design rule is **minimum structure for the project size**. Do not scaffold ten maps and nine rules into every repository.
 
 ## Core model
-- **Tiny/small (≤200 files):** inline map, usually one entry point only.
-- **Medium (201–500):** one primary PRODUCT.md router + useful area READMEs.
-- **Large/monorepo (>500):** hierarchical package routers and conditional domain maps.
+| Size | Files | Entry block | Maps |
+|---|---|---|---|
+| Small | ≤200 | core rules only (~700 bytes) | none |
+| Medium | 201–500 | + PRODUCT.md pointer | PRODUCT.md (+ area maps with evidence) |
+| Large / monorepo | >500 | + list of the area maps actually generated | PRODUCT, DATABASE, AUTH, ROUTES, API, OPERATIONS as evidence allows; package maps |
 
 Maps are navigation hints, not source-of-truth. Source/config/schema wins on facts.
 
@@ -36,14 +48,14 @@ It does not lower model/provider prices, quotas, or context limits. It reduces u
 
 ## One-command installer
 
-The V2.1 installer is stack-agnostic: it can initialize a JavaScript, Python, PHP, Java, Go, Rust, or other repository because it only manages agent/context files. The installer itself requires Node.js 18+.
+The installer is stack-agnostic: it can initialize a JavaScript, Python, PHP, Java, Go, Rust, or other repository because it only manages agent/context files. The installer itself requires Node.js 18+.
 
 ### Run directly from GitHub
 
 From the root of any target repository:
 
 ```bash
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 init .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init .
 ```
 
 It profiles the repository first and installs only the minimum useful structure. It preserves an existing `AGENTS.md` or `CLAUDE.md` and adds a marked optimizer block instead of replacing it.
@@ -51,20 +63,73 @@ It profiles the repository first and installs only the minimum useful structure.
 ### Safe preview
 
 ```bash
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 init . --dry-run
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --dry-run
 ```
 
 ### Inspect / repair state
 
 ```bash
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 profile .
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 doctor .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer profile .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer doctor .
 ```
+
+These commands run the default branch. To pin a version, append a published tag (for example `#v2.3.0`) after the repository name; check the repository's tags first, because an unpublished tag makes `npx` fail.
+
+### Optional rules (opt-in)
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-rules
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-speed
+```
+
+- `--with-rules` copies the runtime rules (large files, noisy output, rereads, long-task checkpoint) to `docs/map/rules/` and adds a one-line pointer to the entry block.
+- `--with-speed` copies `parallel-worktrees.md`: how to split a large task into parts with a copy-paste plan per part, and run them in Kilo Agent Manager (worktree isolation) or separate git worktrees. This reduces wall-clock time, not tokens.
+
+Both are remembered in the manifest, so later `init` runs keep them. `uninstall` removes them.
+
+### Kilo Code / OpenCode plugin (opt-in)
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-kilo-plugin
+```
+
+Writes `.kilo/plugin/ai-coding-token-optimizer.js` (Kilo loads it at start; reload the VS Code window). For the shell tool only, it:
+- blocks package installs, full builds and dev servers with a message telling the agent to use a narrow check or ask the user;
+- compacts long output (>80 lines): strips ANSI codes, collapses repeated lines, keeps the head, the tail and error/warning lines from the middle.
+
+For the read tool (read guard, v2.5):
+- widens very small line ranges to 250 lines, so a large file is not walked in many slices;
+- when an unchanged range is read again within the last 6 tool calls, returns a short note instead of the same text; reading the same range again right after the note returns the full text, so the agent never gets stuck. Older reads are always sent again, because the agent may already have pruned them from context; tracking resets on compaction;
+- refuses whole-file reads of lock files (search them instead).
+
+It never changes files and never touches edit/search tools. Allow a blocked command for one task by creating `.kilo/allow-install`; turn compaction off with `.kilo/no-compact`; turn the read guard off with `.kilo/no-read-guard`. Activity is logged as numbers only (no paths or text) to `.kilo/token-optimizer-log.jsonl` and shown by `measure`.
+
+Measured on the same task and model (960-file Next.js project): v2.4 plugin + rules used 21% fewer tokens than the baseline and 33% fewer than v2.3; shell output fell from ~20K to ~3K tokens. One run per condition, so treat it as indicative.
+
+### Other tools (Tokenade, RTK, snip)
+- **Tokenade** installs a real Kilo/OpenCode plugin and compacts more than shell output (file reads, MCP, web). If you install it, do not also enable `--with-kilo-plugin` compaction (create `.kilo/no-compact`); the install/build guard can stay.
+- **RTK** and **snip** hook Claude Code, Cursor and Codex directly, but on Kilo Code they only add a rules file asking the agent to prefix commands; nothing is enforced.
+- Whatever you add, measure it the same way: `measure --kilo <before> <after>` on the same task and model.
+
+### Measure
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure .
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure --session before.jsonl --compare after.jsonl
+```
+
+- `measure [path]` prints a static estimate (~4 bytes per token): always-loaded entry size, map size, source size, and what whole-file versus focused reads of large files would cost. It is an estimate of exposure, not a saving.
+- `measure --session <log>` sums real token usage, turns, and wall time from an agent session log (JSONL/JSON with `usage` records, such as Claude Code transcripts, Kilo Code/OpenCode `export` JSON, or OpenAI-style API logs). Add `--compare <log>` for a before/after percentage. It reads usage numbers only, not message text. Compare the same task on the same model.
+- `measure --kilo list [--dir <project>]` lists recent Kilo Code sessions; `measure --kilo <before-id> <after-id>` compares them straight from Kilo's local database (read-only; Node 22.13+): turns, tokens, cost, wall time, tool calls with output size, and files read more than once. No export needed.
+- `measure [path]` also lists **ignore candidates** (folders of large dumps/logs) and the Kilo plugin's activity.
+- `--json` prints machine-readable output.
+
+Step-by-step before/after procedure, Kilo Code export commands, and a manual fallback table: [references/measuring.md](references/measuring.md).
 
 ### Uninstall
 
 ```bash
-npx --yes github:shihabulminhaz/ai-coding-token-optimizer#v2.1.0 uninstall . --yes
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer uninstall . --yes
 ```
 
 Uninstall removes only files created by the installer and, when an existing entry file was augmented, removes only the optimizer's marked block. It does not delete the user's entire `AGENTS.md` or `CLAUDE.md`.
