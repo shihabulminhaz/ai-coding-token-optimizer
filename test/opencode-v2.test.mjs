@@ -1,0 +1,156 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const base = join(process.cwd(), "plugins", "opencode-v2");
+const core = await import(pathToFileURL(join(base, "core.js")).href);
+const { createPlugin } = await import(pathToFileURL(join(base, "server.js")).href);
+
+async function withDir(fn) {
+  const dir = await mkdtemp(join(tmpdir(), "atco-oc2-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// Minimal fake of the OpenCode 2.x plugin context: records hooks so tests can fire them.
+async function load(dir, options = {}) {
+  const hooks = {};
+  const ctx = {
+    location: { directory: dir },
+    options,
+    tool: { hook: async (name, cb) => ((hooks[name] = cb), { dispose: async () => {} }) },
+    shell: { hook: async () => ({ dispose: async () => {} }) }
+  };
+  await createPlugin().setup(ctx);
+  let n = 0;
+  const call = async (tool, input, text) => {
+    const id = `c${++n}`;
+    const before = { tool, sessionID: "s1", agent: "developer", messageID: "m1", id, input };
+    await hooks["execute.before"](before);
+    const after = { ...before, input: before.input, status: "completed", result: { output: { output: text }, content: [{ type: "text", text }], metadata: {} } };
+    await hooks["execute.after"](after);
+    return { before, after, text: after.result.content[0].text };
+  };
+  return { hooks, call };
+}
+
+test("oc2: plugin shape is { id, setup } as default export", async () => {
+  const mod = await import(pathToFileURL(join(base, "server.js")).href);
+  assert.equal(mod.default.id, "ai-coding-token-optimizer");
+  assert.equal(typeof mod.default.setup, "function");
+});
+
+test("oc2: blocks package installs and downloads, allows normal commands", () => withDir(async (dir) => {
+  const r = (c) => core.blockedReason(c, { cwd: dir });
+  for (const c of [
+    "npm install", "npm ci --dry-run", "pnpm add zod", "yarn add -D vitest", "bun i", "npm.cmd i lodash",
+    "pip install requests", "python -m pip install x", "uv add httpx", "winget install Git.Git",
+    "choco install nodejs", "Install-Module PSReadLine", "npx --yes cowsay hi", "npx create-next-app@latest app",
+    "npx some-tool-not-installed", "pnpm dlx shadcn add button", "bunx prettier .", "cd web && npm install"
+  ]) assert.ok(r(c), `should block: ${c}`);
+  for (const c of [
+    "npm test", "npm run lint", "npm run build", "node gen.js", "git status",
+    'git commit -m "remove npm install step"', "echo npm install", "Get-ChildItem", "npx --no-install tsc"
+  ]) assert.equal(r(c), null, `should allow: ${c}`);
+}));
+
+test("oc2: npx of a locally installed bin is allowed", () => withDir(async (dir) => {
+  await mkdir(join(dir, "node_modules", ".bin"), { recursive: true });
+  await writeFile(join(dir, "node_modules", ".bin", "tsc.cmd"), "");
+  const sub = join(dir, "packages", "a");
+  await mkdir(sub, { recursive: true });
+  assert.equal(core.blockedReason("npx tsc --noEmit", { cwd: sub }), null);
+  assert.ok(core.blockedReason("npx eslint .", { cwd: sub }));
+  // bin only inside a sub-package: found after `cd`, not from the root
+  await mkdir(join(sub, "node_modules", ".bin"), { recursive: true });
+  await writeFile(join(sub, "node_modules", ".bin", "next"), "");
+  assert.ok(core.blockedReason("npx next lint", { cwd: dir }));
+  assert.equal(core.blockedReason("cd packages/a && npx next lint", { cwd: dir }), null);
+  assert.equal(core.blockedReason("Set-Location packages\\a; npx next lint", { cwd: dir }), null);
+}));
+
+test("oc2: dev servers blocked, builds only with blockBuild", () => {
+  assert.match(core.blockedReason("npm run dev"), /dev server/);
+  assert.match(core.blockedReason("next dev"), /dev server/);
+  assert.equal(core.blockedReason("npm run build"), null);
+  assert.match(core.blockedReason("npm run build", { blockBuild: true }), /full build/);
+});
+
+test("oc2: compact keeps head + tail + error lines and a line count", () => {
+  const lines = Array.from({ length: 300 }, (_, i) => `line ${i}`);
+  lines[150] = "src/a.ts:10:5 error TS2322 bad type";
+  const out = core.compact(lines.join("\n"));
+  assert.ok(out.includes("line 0") && out.includes("line 24") && out.includes("line 299"));
+  assert.ok(!out.includes("line 100\n"));
+  assert.ok(out.includes("TS2322"));
+  assert.match(out, /of 300 lines omitted/);
+  assert.equal(core.compact("short\noutput"), "short\noutput");
+  const custom = core.compact(lines.join("\n"), { maxLines: 10, head: 2, tail: 2 });
+  assert.ok(custom.split("\n").length < 10);
+});
+
+test("oc2: compact collapses repeats and strips ANSI; maxChars caps few long lines", () => {
+  const out = core.compact(Array(50).fill("\u001b[32mok\u001b[0m").join("\n") + "\nend");
+  assert.equal(out, "ok  [x50]\nend");
+  const long = core.compact("x".repeat(100000), { maxChars: 2000 });
+  assert.ok(long.length < 2500 && /characters omitted/.test(long));
+});
+
+test("oc2: settings reads numbers/booleans and ignores unknown keys", () => {
+  const s = core.settings({ maxLines: "40", blockBuild: true, evil: 1, head: -3 });
+  assert.equal(s.maxLines, 40);
+  assert.equal(s.blockBuild, true);
+  assert.equal(s.head, core.DEFAULTS.head);
+  assert.ok(!("evil" in s));
+});
+
+test("oc2 hooks: shell install throws with reason; allow-install flag lifts it", () => withDir(async (dir) => {
+  const { call } = await load(dir);
+  await assert.rejects(call("shell", { command: "npm install left-pad" }, ""), /Blocked by ai-coding-token-optimizer \(package install\)/);
+  await mkdir(join(dir, ".opencode"), { recursive: true });
+  await writeFile(join(dir, ".opencode", "allow-install"), "");
+  await call("shell", { command: "npm install left-pad" }, "ok");
+}));
+
+test("oc2 hooks: long shell output trimmed in content and output; options respected", () => withDir(async (dir) => {
+  const long = Array.from({ length: 300 }, (_, i) => `line ${i}`).join("\n");
+  const { call } = await load(dir, { maxLines: 20, head: 5, tail: 5 });
+  const { after, text } = await call("shell", { command: "node gen.js" }, long);
+  assert.match(text, /of 300 lines omitted/);
+  assert.ok(text.split("\n").length <= 12);
+  assert.equal(after.result.output.output, text);
+  const other = await call("grep", { pattern: "x" }, long);
+  assert.equal(other.text, long, "300 lines is within otherMaxLines");
+  const edit = await call("edit", { path: "a" }, long);
+  assert.equal(edit.text, long);
+}));
+
+test("oc2 hooks: read guard widens tiny ranges, refuses lock files, dedupes repeats", () => withDir(async (dir) => {
+  const file = join(dir, "big.txt");
+  await writeFile(file, "x".repeat(5000));
+  const { call } = await load(dir);
+  const first = await call("read", { path: file, offset: 1, limit: 20 }, "x".repeat(3000));
+  assert.equal(first.before.input.limit, 250);
+  assert.equal(first.text.length, 3000);
+  const second = await call("read", { path: file, offset: 1, limit: 20 }, "x".repeat(3000));
+  assert.match(second.text, /unchanged since you read it/);
+  const third = await call("read", { path: file, offset: 1, limit: 20 }, "x".repeat(3000));
+  assert.equal(third.text.length, 3000, "asking again returns the full text");
+  await assert.rejects(call("read", { path: join(dir, "package-lock.json") }, ""), /lock files/);
+}));
+
+test("oc2 hooks: activity log only when an absolute logFile is given, numbers only", () => withDir(async (dir) => {
+  const logFile = join(dir, "logs", "opt.jsonl");
+  const { call } = await load(dir, { logFile });
+  await assert.rejects(call("shell", { command: "pip install secret-pkg" }, ""));
+  const { readFile } = await import("node:fs/promises");
+  const log = await readFile(logFile, "utf8");
+  assert.match(log, /"kind":"blocked"/);
+  assert.ok(!log.includes("secret-pkg"));
+}));
