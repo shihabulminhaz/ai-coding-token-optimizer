@@ -145,6 +145,43 @@ test("oc2 hooks: read guard widens tiny ranges, refuses lock files, dedupes repe
   await assert.rejects(call("read", { path: join(dir, "package-lock.json") }, ""), /lock files/);
 }));
 
+test("oc2 hooks: readMaxLines caps reads without a limit, keeps explicit limits", () => withDir(async (dir) => {
+  const file = join(dir, "f.txt");
+  await writeFile(file, "x");
+  const { call } = await load(dir, { readMaxLines: 500 });
+  assert.equal((await call("read", { path: file }, "x")).before.input.limit, 500);
+  assert.equal((await call("read", { path: file, offset: 900, limit: 1200 }, "x")).before.input.limit, 1200);
+  const off = await load(dir);
+  assert.equal((await off.call("read", { path: file }, "x")).before.input.limit, undefined);
+}));
+
+test("oc2: psFix rewrites piped Unix filters for PowerShell only where safe", () => {
+  assert.equal(core.psFix("npm test 2>&1 | tail -n 60"), "npm test 2>&1 | Select-Object -Last 60");
+  assert.equal(core.psFix("git log | head -5"), "git log | Select-Object -First 5");
+  assert.equal(core.psFix("x | tail"), "x | Select-Object -Last 10");
+  assert.equal(core.psFix('npx tsc | grep -i "error TS"'), 'npx tsc | Select-String -Pattern "error TS"');
+  assert.equal(core.psFix("cat a | grep -v foo"), "cat a | Select-String -Pattern foo -CaseSensitive -NotMatch");
+  assert.equal(core.psFix("ls | wc -l"), "ls | Measure-Object -Line | Select-Object -ExpandProperty Lines");
+  for (const c of ["bash -c 'node gen.js | tail -n 3'", "wsl -- ls | head -2", "git grep foo", "rg tail src", "echo head", "Get-Content a -Tail 5"]) assert.equal(core.psFix(c), c);
+});
+
+test("oc2 hooks: shell create.before is rewritten only on PowerShell", async () => {
+  let hook;
+  const ctx = {
+    location: { directory: process.cwd() },
+    options: {},
+    tool: { hook: async () => ({}) },
+    shell: { hook: async (name, cb) => ((hook = cb), {}) }
+  };
+  await createPlugin().setup(ctx);
+  const ps = { command: "node gen.js | tail -n 5", shell: "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.EXE" };
+  await hook(ps);
+  assert.equal(ps.command, "node gen.js | Select-Object -Last 5");
+  const sh = { command: "node gen.js | tail -n 5", shell: "/bin/bash" };
+  await hook(sh);
+  assert.equal(sh.command, "node gen.js | tail -n 5");
+});
+
 test("oc2: dropTools removes matching tools but never core tools", async () => {
   const ids = ["read", "edit", "write", "shell", "grep", "browser_click", "browser_snapshot", "question", "subagent", "webfetch"];
   const left = new Set(ids);

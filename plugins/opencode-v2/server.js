@@ -17,7 +17,7 @@
 import { appendFile, mkdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { LOCK_FILE, blockedReason, compact, settings, toolMatcher } from "./core.js";
+import { LOCK_FILE, blockedReason, compact, psFix, settings, toolMatcher } from "./core.js";
 
 const READ_TOOLS = new Set(["read"]);
 const SHELL_TOOLS = new Set(["shell", "bash"]);
@@ -69,6 +69,15 @@ export function createPlugin() {
           for (const t of editor.list()) if (drop(t.id) && !SHELL_TOOLS.has(t.id) && !NEVER_COMPACT.has(t.id)) editor.remove(t.id);
         });
       }
+      if (cfg.fixPowerShell && typeof ctx.shell?.hook === "function") {
+        await ctx.shell.hook("create.before", async (e) => {
+          if (!/(powershell|pwsh)(\.exe)?$/i.test(String(e.shell || ""))) return;
+          const fixed = psFix(e.command);
+          if (fixed === e.command) return;
+          e.command = fixed;
+          await record({ kind: "ps-fixed" });
+        });
+      }
       const sessions = new Map();
       const pending = new Map();
       const state = (id) => {
@@ -109,7 +118,10 @@ export function createPlugin() {
               "Blocked by ai-coding-token-optimizer: lock files are huge and rarely useful whole. Search them for the package name instead, or read a small line range."
             );
           }
-          if (Number.isFinite(input.limit) && input.limit > 0 && input.limit < cfg.readMinLines) {
+          if (cfg.readMaxLines > 0 && !(Number.isFinite(input.limit) && input.limit > 0)) {
+            e.input = { ...input, limit: cfg.readMaxLines };
+            await record({ kind: "read-capped", session: e.sessionID, toLines: cfg.readMaxLines });
+          } else if (Number.isFinite(input.limit) && input.limit > 0 && input.limit < cfg.readMinLines) {
             e.input = { ...input, limit: cfg.readMinLines };
             await record({ kind: "read-widened", session: e.sessionID, fromLines: input.limit, toLines: cfg.readMinLines });
           }

@@ -50,7 +50,26 @@ call; a real bug-fix task with DeepSeek went from 56,888 to 13,103 input tokens 
 step). `question` is also useless headless (nobody answers). Keep `skill`/`browser_*` if your agents
 use them.
 
-Options (all optional): `dropTools` [], `maxLines` 80, `head` 25, `tail` 40, `middleHits` 30, `otherMaxLines` 300,
+## Second biggest: stop the history from growing
+
+Each step re-sends the whole conversation. Real agent sessions ran 100-190 steps and grew to
+130-170K tokens per step because custom provider models had no `limit`, so OpenCode never
+compacted. Set one per model plus `compaction` in `opencode.json`:
+
+```json
+"compaction": { "auto": true, "keep": { "tokens": 12000 } },
+"provider": { "x": { "models": { "m": { "limit": { "context": 64000, "output": 8000 } } } } }
+```
+
+Compaction triggers near `context - output`. Each compaction is one uncached summary call over the
+whole context (it is not in the run's step list, so count it when measuring). Test (6 file reads):
+135,575 -> 50,504 tokens including the compaction call; works through the Gemini proxies too.
+
+Also: `readMaxLines` (e.g. 500) gives reads without a limit a page size (the read tool says where to
+continue), and `fixPowerShell` (on by default) rewrites `| tail -n N`, `| head`, `| grep`, `| wc -l`
+to PowerShell when the shell is PowerShell (skipped inside `bash -c`).
+
+Options (all optional): `dropTools` [], `readMaxLines` 0 (off), `fixPowerShell` true, `maxLines` 80, `head` 25, `tail` 40, `middleHits` 30, `otherMaxLines` 300,
 `maxChars` 24000, `readMinLines` 250, `dedupeWithinCalls` 12, `blockInstall`, `blockDevServer`,
 `blockBuild`, `readGuard`, `compact`, `logFile` (absolute path; numbers only, no output text).
 
