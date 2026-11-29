@@ -51,6 +51,15 @@ export function settings(options = {}) {
   return out;
 }
 
+// options.dropTools: tool ids or `*` globs ("browser_*") removed from what the model is offered.
+// Every offered tool's schema is re-sent on every step, so unused tools cost tokens all the time.
+export function toolMatcher(patterns) {
+  const list = (Array.isArray(patterns) ? patterns : []).filter((p) => typeof p === "string" && p.trim());
+  if (!list.length) return null;
+  const res = list.map((p) => new RegExp("^" + p.trim().replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$", "i"));
+  return (id) => res.some((re) => re.test(id));
+}
+
 export function segments(command) {
   return String(command).split(/;|&&|\|\||\||\r?\n/).map((s) => s.trim()).filter(Boolean);
 }
