@@ -32,7 +32,25 @@ A plain string entry (`"plugins": ["<dir>"]`) works too. Restart OpenCode after 
   replaces an unchanged range read again within `dedupeWithinCalls` calls with a short note (reading
   it once more returns the full text).
 
-Options (all optional): `maxLines` 80, `head` 25, `tail` 40, `middleHits` 30, `otherMaxLines` 300,
+## Biggest saving: trim the fixed context
+
+Every step re-sends the system prompt and every tool schema. Measured on OpenCode 2.3 (empty prompt):
+46,000 chars per call, of which ~21K were the descriptions of every installed skill (`~/.claude`,
+`~/.agents`, ...) and ~5K the Code Mode docs for 46 `browser_*` tools. For headless coding agents:
+
+```json
+"plugins": [{ "package": "<this dir>", "options": {
+  "dropTools": ["browser_*", "experimental_*", "opencode_*", "question", "subagent", "websearch", "skill"] } }],
+"permission": { "skill": "deny" }
+```
+
+`dropTools` (ids or `*` globs; read/edit/write/shell are never dropped) removes tools from what the
+model is offered; `permission.skill: deny` removes the skill list. Result: 46,000 → 11,800 chars per
+call; a real bug-fix task with DeepSeek went from 56,888 to 13,103 input tokens (~11.4K → ~3.3K per
+step). `question` is also useless headless (nobody answers). Keep `skill`/`browser_*` if your agents
+use them.
+
+Options (all optional): `dropTools` [], `maxLines` 80, `head` 25, `tail` 40, `middleHits` 30, `otherMaxLines` 300,
 `maxChars` 24000, `readMinLines` 250, `dedupeWithinCalls` 12, `blockInstall`, `blockDevServer`,
 `blockBuild`, `readGuard`, `compact`, `logFile` (absolute path; numbers only, no output text).
 

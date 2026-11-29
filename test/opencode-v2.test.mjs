@@ -145,6 +145,24 @@ test("oc2 hooks: read guard widens tiny ranges, refuses lock files, dedupes repe
   await assert.rejects(call("read", { path: join(dir, "package-lock.json") }, ""), /lock files/);
 }));
 
+test("oc2: dropTools removes matching tools but never core tools", async () => {
+  const ids = ["read", "edit", "write", "shell", "grep", "browser_click", "browser_snapshot", "question", "subagent", "webfetch"];
+  const left = new Set(ids);
+  const ctx = {
+    location: { directory: process.cwd() },
+    options: { dropTools: ["browser_*", "question", "SubAgent", "shell", "read"] },
+    tool: {
+      hook: async () => ({ dispose: async () => {} }),
+      transform: async (cb) => (cb({ list: () => [...left].map((id) => ({ id })), remove: (id) => left.delete(id) }), { dispose: async () => {} })
+    }
+  };
+  await createPlugin().setup(ctx);
+  assert.deepEqual([...left].sort(), ["edit", "grep", "read", "shell", "webfetch", "write"]);
+  assert.equal(core.toolMatcher([]), null);
+  assert.ok(core.toolMatcher(["opencode_*"])("opencode_session_move"));
+  assert.ok(!core.toolMatcher(["opencode_*"])("xopencode_a"));
+});
+
 test("oc2 hooks: activity log only when an absolute logFile is given, numbers only", () => withDir(async (dir) => {
   const logFile = join(dir, "logs", "opt.jsonl");
   const { call } = await load(dir, { logFile });

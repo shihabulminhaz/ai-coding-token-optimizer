@@ -17,7 +17,7 @@
 import { appendFile, mkdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { LOCK_FILE, blockedReason, compact, settings } from "./core.js";
+import { LOCK_FILE, blockedReason, compact, settings, toolMatcher } from "./core.js";
 
 const READ_TOOLS = new Set(["read"]);
 const SHELL_TOOLS = new Set(["shell", "bash"]);
@@ -63,6 +63,12 @@ export function createPlugin() {
           await appendFile(logFile, JSON.stringify({ t: Date.now(), ...entry }) + "\n", "utf8");
         } catch {}
       };
+      const drop = toolMatcher(ctx.options?.dropTools);
+      if (drop && typeof ctx.tool?.transform === "function") {
+        await ctx.tool.transform((editor) => {
+          for (const t of editor.list()) if (drop(t.id) && !SHELL_TOOLS.has(t.id) && !NEVER_COMPACT.has(t.id)) editor.remove(t.id);
+        });
+      }
       const sessions = new Map();
       const pending = new Map();
       const state = (id) => {
