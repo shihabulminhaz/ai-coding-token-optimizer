@@ -31,6 +31,7 @@ export const DEFAULTS = Object.freeze({
   otherMaxLines: 300, // other tools (grep, glob, list, MCP, web) get a looser limit
   maxChars: 24000, // any tool text longer than this is cut even when it has few lines
   readMinLines: 250,
+  readMaxLines: 0, // > 0: a read without a limit gets this limit (the read tool says where to continue)
   dedupeWithinCalls: 12,
   dedupeWithinMs: 10 * 60 * 1000,
   minDedupeChars: 1500,
@@ -38,6 +39,7 @@ export const DEFAULTS = Object.freeze({
   blockDevServer: true,
   blockBuild: false,
   readGuard: true,
+  fixPowerShell: true,
   compact: true
 });
 
@@ -58,6 +60,23 @@ export function toolMatcher(patterns) {
   if (!list.length) return null;
   const res = list.map((p) => new RegExp("^" + p.trim().replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$", "i"));
   return (id) => res.some((re) => re.test(id));
+}
+
+// Agents often pipe into Unix filters; on PowerShell those fail and cost a turn. Rewrites only the
+// piped forms (`... | tail -n 20`, `| head -5`, `| grep -i foo`, `| wc -l`) to PowerShell equivalents.
+export function psFix(command) {
+  if (typeof command !== "string") return command;
+  if (/\b(bash|sh|zsh|wsl)(\.exe)?\s+(-\w*c|--)\s/i.test(command)) return command; // a real Unix shell runs it
+  return command
+    .replace(/\|\s*tail\s+(?:-n\s*)?-?(\d+)\b/g, "| Select-Object -Last $1")
+    .replace(/\|\s*tail\b(?!\s*-)/g, "| Select-Object -Last 10")
+    .replace(/\|\s*head\s+(?:-n\s*)?-?(\d+)\b/g, "| Select-Object -First $1")
+    .replace(/\|\s*head\b(?!\s*-)/g, "| Select-Object -First 10")
+    .replace(/\|\s*wc\s+-l\b/g, "| Measure-Object -Line | Select-Object -ExpandProperty Lines")
+    .replace(/\|\s*grep\s+((?:-[EiFv]+\s+)*)("[^"]*"|'[^']*'|[^\s|;]+)/g, (_, flags, pat) => {
+      const f = flags.replace(/\s+/g, "");
+      return `| Select-String -Pattern ${pat}${/i/.test(f) ? "" : " -CaseSensitive"}${/F/.test(f) ? " -SimpleMatch" : ""}${/v/.test(f) ? " -NotMatch" : ""}`;
+    });
 }
 
 export function segments(command) {
