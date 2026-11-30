@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync as existsSyncSafe } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const base = join(process.cwd(), "plugins", "opencode-v2");
@@ -208,4 +209,68 @@ test("oc2 hooks: activity log only when an absolute logFile is given, numbers on
   const log = await readFile(logFile, "utf8");
   assert.match(log, /"kind":"blocked"/);
   assert.ok(!log.includes("secret-pkg"));
+}));
+
+test("oc2: quoted text and here-strings are not treated as commands", () => {
+  const r = (c) => core.blockedReason(c, { cwd: process.cwd() });
+  assert.equal(r('Select-String -Path ci.yml -Pattern "node --test|npm ci|sample-app_"'), null);
+  assert.equal(r(`node -e "console.log('npm install foo')"`), null);
+  assert.equal(r("$x = @'\nnpm install foo\n'@; Write-Output $x"), null);
+  assert.equal(r('(Get-Content a.ts -Raw).Replace("npx foo", "bar")'), null);
+  assert.ok(r('cd "E:\some dir"; npm ci'));
+  assert.equal(core.commandDir(`cd "C:/a b"; npx tsc`, "D:/"), resolve("C:/a b"));
+});
+
+test("oc2: ensureNodeModules links main's node_modules into a worktree with the same lockfile", () => withDir(async (dir) => {
+  const { execFileSync } = await import("node:child_process");
+  const git = (...a) => execFileSync("git", a, { cwd: dir, stdio: "ignore" });
+  const main = join(dir, "main");
+  await mkdir(join(main, "node_modules", ".bin"), { recursive: true });
+  await writeFile(join(main, "node_modules", ".bin", "tsc.cmd"), "");
+  await writeFile(join(main, "package.json"), "{}");
+  await writeFile(join(main, "package-lock.json"), '{"v":1}');
+  await writeFile(join(main, ".gitignore"), "node_modules\n");
+  execFileSync("git", ["init", "-q"], { cwd: main });
+  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"], { cwd: main });
+  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], { cwd: main });
+  execFileSync("git", ["worktree", "add", "-q", join(dir, "wt"), "-b", "wt"], { cwd: main });
+  execFileSync("git", ["worktree", "add", "-q", join(dir, "wt2"), "-b", "wt2"], { cwd: main });
+  const wt = join(dir, "wt");
+  assert.ok(core.blockedReason("npx tsc --noEmit", { cwd: wt }), "no node_modules yet: npx would download");
+  assert.equal(core.ensureNodeModules(wt), "linked");
+  assert.ok(existsSyncSafe(join(wt, "node_modules", ".bin", "tsc.cmd")));
+  assert.equal(core.blockedReason("npx tsc --noEmit", { cwd: wt }), null);
+  assert.equal(core.ensureNodeModules(wt), "present");
+  await writeFile(join(dir, "wt2", "package-lock.json"), '{"v":2}');
+  assert.equal(core.ensureNodeModules(join(dir, "wt2")), "lock-differs");
+  assert.equal(core.ensureNodeModules(join(dir, "nope")), "not-node");
+  void git;
+}));
+
+test("oc2 hooks: a compaction event resets the read memory, so no false 'already read' note", () => withDir(async (dir) => {
+  const file = join(dir, "big.txt");
+  await writeFile(file, "x".repeat(5000));
+  const hooks = {};
+  let push;
+  const events = { [Symbol.asyncIterator]: () => ({ next: () => new Promise((r) => (push = r)) }) };
+  const ctx = {
+    location: { directory: dir },
+    options: {},
+    tool: { hook: async (n, cb) => ((hooks[n] = cb), {}) },
+    event: { subscribe: () => events }
+  };
+  await createPlugin().setup(ctx);
+  const call = async (id) => {
+    const before = { tool: "read", sessionID: "s1", id, input: { path: file, offset: 1, limit: 300 } };
+    await hooks["execute.before"](before);
+    const after = { ...before, status: "completed", result: { content: [{ type: "text", text: "y".repeat(3000) }] } };
+    await hooks["execute.after"](after);
+    return after.result.content[0].text;
+  };
+  assert.equal((await call("a")).length, 3000);
+  assert.match(await call("b"), /unchanged since you read it/);
+  await call("c"); // asking again returns full text
+  push({ value: { type: "session.compaction.ended", properties: { sessionID: "s1" } }, done: false });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal((await call("d")).length, 3000, "after compaction the full text is sent");
 }));
