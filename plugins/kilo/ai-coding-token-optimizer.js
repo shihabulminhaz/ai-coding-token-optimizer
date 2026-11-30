@@ -43,7 +43,7 @@ const READ_DEFAULT_LINES = 2000; // OpenCode/Kilo read tool default when no limi
 const DEDUPE_WITHIN_CALLS = 12; // tool calls; covers a read->grep->edit->test cycle before context pruning
 const DEDUPE_WITHIN_MS = 10 * 60 * 1000;
 const MIN_DEDUPE_CHARS = 1500;
-const LOCK_FILE = /(^|[\\/])(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|deno\.lock|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock)$/i;
+const LOCK_FILE = /(^|[\\/])(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|deno\.lock|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|uv\.lock)$/i;
 // eslint-disable-next-line no-control-regex
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 

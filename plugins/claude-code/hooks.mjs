@@ -34,9 +34,9 @@ export function handle(input, options = {}) {
   const f = { ...flags(cwd), ...(options.flags || {}) };
 
   if (event === "PreToolUse") {
-    if (f.allowInstall) return null;
     const command = input.tool_input?.command;
-    const why = blockedReason(command, { cwd, blockInstall: o.blockInstall, blockDevServer: o.blockDevServer, blockBuild: o.blockBuild });
+    // allow-install lifts only the install/download rule, never dev-server or build rules.
+    const why = blockedReason(command, { cwd, blockInstall: o.blockInstall && !f.allowInstall, blockDevServer: o.blockDevServer, blockBuild: o.blockBuild });
     if (!why) return null;
     return {
       hookSpecificOutput: {

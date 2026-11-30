@@ -322,3 +322,35 @@ test("oc2 (review): string content is trimmed too; allow-install does not lift t
   await hooks["execute.before"]({ tool: "shell", sessionID: "s", id: "y", input: { command: "npm install x" } });
   await assert.rejects(hooks["execute.before"]({ tool: "shell", sessionID: "s", id: "z", input: { command: "npm run dev" } }), /dev server/);
 }));
+
+test("oc2 (review): same-mtime same-size edit is never answered with 'unchanged'", () => withDir(async (dir) => {
+  const { stat, utimes } = await import("node:fs/promises");
+  const file = join(dir, "a.ts");
+  await writeFile(file, "a".repeat(4000));
+  const st = await stat(file);
+  const hooks = {};
+  await createPlugin().setup({ location: { directory: dir }, options: {}, tool: { hook: async (n, cb) => ((hooks[n] = cb), {}) } });
+  const read = async (id) => {
+    const b = { tool: "read", sessionID: "s", id, input: { path: file, offset: 1, limit: 300 } };
+    await hooks["execute.before"](b);
+    const a = { ...b, status: "completed", result: { output: { type: "text-page", offset: 1 }, content: [{ type: "text", text: "x".repeat(3000) }] } };
+    await hooks["execute.after"](a);
+    return a.result.content[0].text;
+  };
+  await read("1");
+  await writeFile(file, "b".repeat(4000));
+  await utimes(file, st.atime, st.mtime);
+  assert.equal((await read("2")).length, 3000);
+}));
+
+test("review: claude allow-install does not lift the dev-server rule; kilo blocks whole uv.lock reads", () => withDir(async (dir) => {
+  const { spawnSync } = await import("node:child_process");
+  await mkdir(join(dir, ".claude"), { recursive: true });
+  await writeFile(join(dir, ".claude", "allow-install"), "");
+  const run = (command) => spawnSync(process.execPath, [join(process.cwd(), "plugins", "claude-code", "hooks.mjs")], { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", cwd: dir, tool_input: { command } }), encoding: "utf8" }).stdout;
+  assert.match(run("npm run dev"), /deny/);
+  assert.doesNotMatch(run("npm install zod"), /deny/);
+  const { AiCodingTokenOptimizer: Kilo } = await import(pathToFileURL(join(process.cwd(), "plugins", "kilo", "ai-coding-token-optimizer.js")).href);
+  const k = await Kilo({ directory: dir });
+  await assert.rejects(k["tool.execute.before"]({ tool: "read", sessionID: "s", callID: "c" }, { args: { filePath: join(dir, "uv.lock") } }), /lock files/);
+}));
