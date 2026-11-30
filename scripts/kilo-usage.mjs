@@ -65,6 +65,16 @@ function collect(node, acc, seen) {
       acc.last = Math.max(acc.last, t);
     }
   };
+  const unitId = typeof node.id === "string" ? node.id : null;
+  // Separate units: user turns (user messages), assistant records, model calls (step-finish parts).
+  if (node.role === "user" && unitId && !seen.has(`user:${unitId}`)) {
+    seen.add(`user:${unitId}`);
+    acc.userTurns++;
+  }
+  if (node.type === "step-finish" && !(unitId && seen.has(`step:${unitId}`))) {
+    if (unitId) seen.add(`step:${unitId}`);
+    acc.steps++;
+  }
   if (node.role === "user" || node.role === "assistant") {
     const t = node.time;
     if (t && typeof t === "object") {
@@ -87,7 +97,7 @@ function collect(node, acc, seen) {
       acc.cacheRead += cacheRead;
       acc.cacheWrite += cacheWrite;
       acc.cost += n(node.cost);
-      acc.turns++;
+      acc.assistantRecords++;
       const created = toMs(node.time?.created);
       if (created !== undefined) acc.contexts.push([created, input + cacheRead + cacheWrite]);
       const model = node.modelID || node.model?.modelID;
@@ -111,7 +121,7 @@ function collect(node, acc, seen) {
 }
 
 export function sessionUsage({ db, tables }, id) {
-  const acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0, first: Infinity, last: -Infinity, models: new Set(), tools: {}, reads: new Map(), contexts: [] };
+  const acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, assistantRecords: 0, steps: 0, userTurns: 0, first: Infinity, last: -Infinity, models: new Set(), tools: {}, reads: new Map(), contexts: [] };
   const seen = new Set();
   let rows = 0;
   for (const t of tables) {
@@ -136,7 +146,10 @@ export function sessionUsage({ db, tables }, id) {
   return {
     session: id,
     models: [...acc.models],
-    turns: acc.turns,
+    // Units are reported separately; null = not observable in this session's rows.
+    assistantRecords: acc.assistantRecords,
+    modelCalls: acc.steps || null,
+    userTurns: acc.userTurns || null,
     inputTokens: acc.input,
     cacheReadTokens: acc.cacheRead,
     cacheWriteTokens: acc.cacheWrite,
@@ -144,8 +157,10 @@ export function sessionUsage({ db, tables }, id) {
     totalTokens: total,
     cost: Math.round(acc.cost * 10000) / 10000,
     wallSeconds: Number.isFinite(acc.first) && acc.last > acc.first ? Math.round((acc.last - acc.first) / 1000) : null,
-    tokensPerTurn: acc.turns ? Math.round(total / acc.turns) : 0,
-    // Context sent on the first model call = fixed overhead (system prompt, tool schemas, rules, MCP).
+    tokensPerAssistantRecord: acc.assistantRecords ? Math.round(total / acc.assistantRecords) : 0,
+    tokensPerModelCall: acc.steps ? Math.round(total / acc.steps) : null,
+    // Context on the first assistant record: includes system prompt, tools and rules, but also the task and any
+    // carried-over history, so it is an upper bound on fixed overhead, not the overhead itself.
     firstTurnContext: acc.contexts.length ? acc.contexts.sort((a, b) => a[0] - b[0])[0][1] : null,
     lastTurnContext: acc.contexts.length ? acc.contexts.sort((a, b) => a[0] - b[0])[acc.contexts.length - 1][1] : null,
     tools: Object.fromEntries(
@@ -181,7 +196,7 @@ const pct = (a, b) => (typeof a !== "number" || typeof b !== "number" || !a ? ""
 
 export function formatComparison(results) {
   const out = [];
-  const keys = [["turns", "turns"], ["input tokens", "inputTokens"], ["cache-read tokens", "cacheReadTokens"], ["cache-write tokens", "cacheWriteTokens"], ["output tokens", "outputTokens"], ["total tokens", "totalTokens"], ["tokens per turn", "tokensPerTurn"], ["first-turn context", "firstTurnContext"], ["last-turn context", "lastTurnContext"], ["cost", "cost"], ["wall time (s)", "wallSeconds"]];
+  const keys = [["assistant records", "assistantRecords"], ["model calls", "modelCalls"], ["user turns", "userTurns"], ["input tokens", "inputTokens"], ["cache-read tokens", "cacheReadTokens"], ["cache-write tokens", "cacheWriteTokens"], ["output tokens", "outputTokens"], ["total tokens", "totalTokens"], ["tokens per record", "tokensPerAssistantRecord"], ["tokens per call", "tokensPerModelCall"], ["first-record context", "firstTurnContext"], ["last-record context", "lastTurnContext"], ["cost", "cost"], ["wall time (s)", "wallSeconds"]];
   const base = results[0];
   out.push("".padEnd(20) + results.map((r) => String(r.session).slice(0, 18).padStart(22)).join(""));
   out.push("model".padEnd(20) + results.map((r) => (r.models || []).join(",").slice(0, 20).padStart(22)).join(""));

@@ -106,6 +106,15 @@ It never changes files and never touches edit/search tools. Allow a blocked comm
 
 Measured on the same task and model (960-file Next.js project): v2.4 plugin + rules used 21% fewer tokens than the baseline and 33% fewer than v2.3; shell output fell from ~20K to ~3K tokens. One run per condition, so treat it as indicative.
 
+### Claude Code hooks (opt-in, manual)
+
+`plugins/claude-code/hooks.mjs` is a Claude Code [hooks](https://code.claude.com/docs/en/hooks) adapter that reuses the OpenCode v2 policy core. For the Bash tool only:
+- **PreToolUse:** package installs, downloads (`npx` of a package not installed locally) and dev servers are denied (`permissionDecision: "deny"`) with the reason shown to Claude. Everything else goes through the normal permission flow. Commands are never rewritten.
+- **PostToolUse:** long `stdout`/`stderr` is compacted (head, tail, error lines from the middle, repeated lines collapsed) through `hookSpecificOutput.updatedToolOutput`, keeping the Bash result shape (`stdout`, `stderr`, `interrupted`, `isImage`). Failed calls (string results) and images are left alone. The command already ran; only what Claude sees is shorter.
+- No read guard, so nothing needs a `PostCompact` reset.
+
+It is not installed by `init`. To try it, merge the `hooks` block from [`plugins/claude-code/settings.example.json`](plugins/claude-code/settings.example.json) into a project's `.claude/settings.json` (or `.claude/settings.local.json`) and change the path to this checkout. Per project: `.claude/allow-install` lets blocked commands through for one task; `.claude/no-compact` turns trimming off. Any hook error fails open (no output, exit 0).
+
 ### Other tools (Tokenade, RTK, snip)
 - **Tokenade** installs a real Kilo/OpenCode plugin and compacts more than shell output (file reads, MCP, web). If you install it, do not also enable `--with-kilo-plugin` compaction (create `.kilo/no-compact`); the install/build guard can stay.
 - **RTK** and **snip** hook Claude Code, Cursor and Codex directly, but on Kilo Code they only add a rules file asking the agent to prefix commands; nothing is enforced.
@@ -119,8 +128,8 @@ npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure --session befo
 ```
 
 - `measure [path]` prints a static estimate (~4 bytes per token): always-loaded entry size, map size, source size, and what whole-file versus focused reads of large files would cost. It is an estimate of exposure, not a saving.
-- `measure --session <log>` sums real token usage, turns, and wall time from an agent session log (JSONL/JSON with `usage` records, such as Claude Code transcripts, Kilo Code/OpenCode `export` JSON, or OpenAI-style API logs). Add `--compare <log>` for a before/after percentage. It reads usage numbers only, not message text. Compare the same task on the same model.
-- `measure --kilo list [--dir <project>]` lists recent Kilo Code sessions; `measure --kilo <before-id> <after-id>` compares them straight from Kilo's local database (read-only; Node 22.13+): turns, tokens, cost, wall time, tool calls with output size, and files read more than once. No export needed.
+- `measure --session <log>` sums real token usage and wall time from an agent session log (JSONL/JSON with `usage` records, such as Claude Code transcripts, Kilo Code/OpenCode `export` JSON, or OpenAI Chat/Responses API logs). Units are reported separately: usage records, model calls, agent steps (only when the log carries `step_id`/`turn_id`), assistant records and user turns; a unit the log does not expose is `n/a`, never guessed. Responses API `input_tokens_details.cached_tokens` counts as cache read. Add `--compare <log>` for a before/after percentage. It reads usage numbers only, not message text. Compare the same task on the same model.
+- `measure --kilo list [--dir <project>]` lists recent Kilo Code sessions; `measure --kilo <before-id> <after-id>` compares them straight from Kilo's local database (read-only; Node 22.13+): assistant records, model calls (step-finish parts), user turns, tokens, cost, wall time, tool calls with output size, and files read more than once. "First-record context" includes the task and any carried-over history, so it is an upper bound on fixed overhead. No export needed.
 - `measure [path]` also lists **ignore candidates** (folders of large dumps/logs) and the Kilo plugin's activity.
 - `--json` prints machine-readable output.
 

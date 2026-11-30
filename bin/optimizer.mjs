@@ -359,23 +359,22 @@ function routeFromPagesFile(p) {
   }).join("/");
   return { route: "/" + r, kind: "page" };
 }
+const APP_ROUTE_FILE = /(?:^|\/)app\/(?:(.*)\/)?(page|route)\.(tsx|ts|jsx|js)$/;
 function routeFromAppFile(p) {
-  // p like app/foo/page.tsx or app/api/foo/route.ts
-  const isRoute = p.endsWith("/route.ts") || p.endsWith("/route.js") || p.endsWith("/route.tsx");
-  let inner = p;
-  // find app/ prefix
-  const idx = inner.indexOf("app/");
-  inner = inner.slice(idx + "app/".length);
-  if (isRoute) inner = inner.replace(/\/route\.(ts|js|tsx)$/, "");
-  else inner = inner.replace(/\/page\.(tsx|ts|js|jsx)$/, "");
-  if (inner === "" || inner === "index") return { route: "/", kind: isRoute ? "route" : "page" };
-  inner = inner.split("/").map((seg) => {
-    if (seg.startsWith("[[...") && seg.endsWith("]]")) return "*";
-    if (seg.startsWith("[...") && seg.endsWith("]")) return "*";
-    if (seg.startsWith("[") && seg.endsWith("]")) return ":" + seg.slice(1, -1);
-    return seg;
-  }).join("/");
-  return { route: "/" + inner + (isRoute ? " (route)" : ""), kind: isRoute ? "route" : "page" };
+  // p like app/page.tsx, app/(shop)/cart/page.tsx, src/app/api/foo/route.ts
+  const m = p.match(APP_ROUTE_FILE);
+  if (!m) return null;
+  const isRoute = m[2] === "route";
+  const segs = (m[1] || "").split("/").filter(Boolean)
+    // Route groups "(name)" and parallel slots "@name" are not URL segments.
+    .filter((seg) => !(seg.startsWith("(") && seg.endsWith(")") && !seg.startsWith("(.")) && !seg.startsWith("@"))
+    .map((seg) => {
+      if (seg.startsWith("[[...") && seg.endsWith("]]")) return "*";
+      if (seg.startsWith("[...") && seg.endsWith("]")) return "*";
+      if (seg.startsWith("[") && seg.endsWith("]")) return ":" + seg.slice(1, -1);
+      return seg;
+    });
+  return { route: "/" + segs.join("/") + (isRoute ? " (route)" : ""), kind: isRoute ? "route" : "page" };
 }
 
 /** Scan all evidence deterministically; bounded reads, safe paths */
@@ -488,9 +487,7 @@ async function scanEvidence(dir, allRelSorted, namesSet) {
   const appCandidates = E.filter((p) => {
     if (isSensitiveRelPath(p)) return false;
     if (isExcludedPrefix(p) || p.startsWith(".kilo/worktrees/")) return false;
-    if (p.includes("/app/") && (p.endsWith("/page.tsx") || p.endsWith("/page.ts") || p.endsWith("/page.js") || p.endsWith("/route.ts") || p.endsWith("/route.js"))) return true;
-    if (p.startsWith("app/") && (p.endsWith("/page.tsx") || p.endsWith("/page.ts") || p.endsWith("/route.ts"))) return true;
-    return false;
+    return APP_ROUTE_FILE.test(p);
   }).sort();
   // Build paired file->route records directly — no separate sorts
   const pagesPairs = pagesCandidates.map((f) => {
@@ -1130,12 +1127,14 @@ async function init() {
     ignore: withIgnore || Boolean(previous?.options?.ignore)
   };
   const fullBlock = buildEntryBlock(p, options, evidence);
-  const pointerBlock = [
+  // A pointer always names the file that actually received the full block, never a file that may not exist.
+  const pointerBlockTo = (canonical) => [
     markerStart,
     "# AI Coding Token Optimizer",
-    "See AGENTS.md for the canonical optimizer rules.",
+    `See ${canonical} for the canonical optimizer rules.`,
     markerEnd
   ].join("\n");
+  const pointerBlock = pointerBlockTo("AGENTS.md");
 
   // An entry file the installer created itself is tracked in `created` (hash-managed), not `modifiedEntries`.
   const installerCreated = (rel) => created.has(rel) && !modifiedEntries.has(rel);
@@ -1163,7 +1162,7 @@ async function init() {
     }
   } else if (existingClaude) {
     await applyEntry("CLAUDE.md", fullBlock);
-    if (existingGemini) await applyEntry("GEMINI.md", pointerBlock);
+    if (existingGemini) await applyEntry("GEMINI.md", pointerBlockTo("CLAUDE.md"));
   } else if (existingGemini) {
     await applyEntry("GEMINI.md", fullBlock);
   } else {
@@ -1588,16 +1587,33 @@ function collectUsage(node, acc, seen) {
       acc.output += output;
       acc.cacheRead += cacheRead;
       acc.cacheWrite += cacheWrite;
-      acc.turns++;
+      acc.records++;
+      acc.assistantRecords++;
     }
+  }
+  // OpenCode/Kilo: one step-finish part per model call inside an assistant message; user-role messages are user turns.
+  const unitId = typeof node.id === "string" ? node.id : null;
+  if (node.type === "step-finish") {
+    if (!(unitId && seen.has(`step:${unitId}`))) {
+      if (unitId) seen.add(`step:${unitId}`);
+      acc.stepFinishes++;
+    }
+  }
+  if (node.role === "user" && unitId && !node.usage && !seen.has(`user:${unitId}`)) {
+    seen.add(`user:${unitId}`);
+    acc.userTurns++;
   }
   const u = node.usage;
   if (u && typeof u === "object" && !Array.isArray(u)) {
     const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-    const cacheRead = n(u.cache_read_input_tokens) || n(u.prompt_tokens_details?.cached_tokens) || n(u.cached_tokens);
+    // OpenAI Responses API: input_tokens INCLUDES input_tokens_details.cached_tokens.
+    const responsesCached = n(u.input_tokens_details?.cached_tokens);
+    const cacheRead = n(u.cache_read_input_tokens) || responsesCached || n(u.prompt_tokens_details?.cached_tokens) || n(u.cached_tokens);
     const cacheWrite = n(u.cache_creation_input_tokens);
-    // Anthropic-style input_tokens excludes cache; OpenAI-style prompt_tokens includes cached tokens.
-    const input = "input_tokens" in u ? n(u.input_tokens) : Math.max(0, n(u.prompt_tokens) - cacheRead);
+    // Anthropic-style input_tokens excludes cache; OpenAI Chat prompt_tokens and Responses input_tokens include cached tokens.
+    const input = "input_tokens" in u
+      ? (responsesCached && !n(u.cache_read_input_tokens) ? Math.max(0, n(u.input_tokens) - responsesCached) : n(u.input_tokens))
+      : Math.max(0, n(u.prompt_tokens) - cacheRead);
     const output = "output_tokens" in u ? n(u.output_tokens) : n(u.completion_tokens);
     const id = node.id ?? node.message_id ?? node.uuid;
     const key = typeof id === "string" ? id : null;
@@ -1608,7 +1624,11 @@ function collectUsage(node, acc, seen) {
       acc.output += output;
       acc.cacheRead += cacheRead;
       acc.cacheWrite += cacheWrite;
-      acc.turns++;
+      acc.records++;
+      acc.modelCalls++;
+      // Agent step / turn ids only when the log actually carries them; several calls can share one step.
+      const stepId = node.step_id ?? node.stepId ?? node.turn_id ?? node.turnId;
+      if (typeof stepId === "string" || typeof stepId === "number") acc.stepIds.add(String(stepId));
     }
   }
   for (const [k, v] of Object.entries(node)) {
@@ -1625,7 +1645,10 @@ async function measureSession(file) {
   } catch {
     throw new Error(`Session log not found: ${path}`);
   }
-  const acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, first: Infinity, last: -Infinity };
+  const acc = {
+    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, first: Infinity, last: -Infinity,
+    records: 0, modelCalls: 0, assistantRecords: 0, stepFinishes: 0, userTurns: 0, stepIds: new Set()
+  };
   const seen = new Set();
   let parsedAny = false;
   try {
@@ -1641,18 +1664,25 @@ async function measureSession(file) {
     }
   }
   if (!parsedAny) throw new Error(`Not a JSON/JSONL session log: ${path}`);
-  if (!acc.turns) throw new Error(`No token usage records found in: ${path}`);
+  if (!acc.records) throw new Error(`No token usage records found in: ${path}`);
   const total = acc.input + acc.output + acc.cacheRead + acc.cacheWrite;
   const seconds = Number.isFinite(acc.first) && acc.last > acc.first ? Math.round((acc.last - acc.first) / 1000) : null;
+  // Separate units; null = this log does not expose that unit (never inferred from another one).
+  const calls = acc.modelCalls + acc.stepFinishes;
   return {
-    turns: acc.turns,
+    usageRecords: acc.records,
+    modelCalls: calls || null,
+    agentSteps: acc.stepIds.size || null,
+    assistantRecords: acc.assistantRecords || null,
+    userTurns: acc.userTurns || null,
     inputTokens: acc.input,
     cacheReadTokens: acc.cacheRead,
     cacheWriteTokens: acc.cacheWrite,
     outputTokens: acc.output,
     totalTokens: total,
     wallSeconds: seconds,
-    tokensPerTurn: Math.round(total / acc.turns)
+    tokensPerRecord: Math.round(total / acc.records),
+    tokensPerModelCall: calls ? Math.round(total / calls) : null
   };
 }
 function pct(before, after) {
@@ -1714,13 +1744,18 @@ async function measure() {
       return;
     }
     const rows = [
-      ["turns", "turns"],
+      ["usage records", "usageRecords"],
+      ["model calls", "modelCalls"],
+      ["agent steps", "agentSteps"],
+      ["assistant records", "assistantRecords"],
+      ["user turns", "userTurns"],
       ["input tokens", "inputTokens"],
       ["cache-read tokens", "cacheReadTokens"],
       ["cache-write tokens", "cacheWriteTokens"],
       ["output tokens", "outputTokens"],
       ["total tokens", "totalTokens"],
-      ["tokens per turn", "tokensPerTurn"],
+      ["tokens per record", "tokensPerRecord"],
+      ["tokens per call", "tokensPerModelCall"],
       ["wall time (s)", "wallSeconds"]
     ];
     log(after ? "session comparison (measured from logs)" : "session usage (measured from log)");

@@ -123,7 +123,7 @@ test("v2.3: measure --session sums usage, dedupes repeated message ids, and comp
   await writeFile(join(dir, "before.jsonl"), before);
   await writeFile(join(dir, "after.json"), after);
   const b = JSON.parse((await run(["measure", "--session", join(dir, "before.jsonl"), "--json"])).stdout);
-  assert.deepEqual(b, { turns: 2, inputTokens: 110, cacheReadTokens: 3600, cacheWriteTokens: 200, outputTokens: 90, totalTokens: 4000, wallSeconds: 600, tokensPerTurn: 2000 });
+  assert.deepEqual(b, { usageRecords: 2, modelCalls: 2, agentSteps: null, assistantRecords: null, userTurns: null, inputTokens: 110, cacheReadTokens: 3600, cacheWriteTokens: 200, outputTokens: 90, totalTokens: 4000, wallSeconds: 600, tokensPerRecord: 2000, tokensPerModelCall: 2000 });
   const c = JSON.parse((await run(["measure", `--session=${join(dir, "before.jsonl")}`, "--compare", join(dir, "after.json"), "--json"])).stdout);
   assert.equal(c.after.totalTokens, 2000);
   assert.equal(c.after.inputTokens, 500);
@@ -186,5 +186,5 @@ test("v2.3.1: measure --session reads Kilo/OpenCode export tokens without double
   };
   await writeFile(join(dir, "kilo.json"), JSON.stringify(exp));
   const r = JSON.parse((await run(["measure", "--session", join(dir, "kilo.json"), "--json"])).stdout);
-  assert.deepEqual(r, { turns: 2, inputTokens: 150, cacheReadTokens: 3600, cacheWriteTokens: 200, outputTokens: 50, totalTokens: 4000, wallSeconds: 600, tokensPerTurn: 2000 });
+  assert.deepEqual(r, { usageRecords: 2, modelCalls: 2, agentSteps: null, assistantRecords: 2, userTurns: 1, inputTokens: 150, cacheReadTokens: 3600, cacheWriteTokens: 200, outputTokens: 50, totalTokens: 4000, wallSeconds: 600, tokensPerRecord: 2000, tokensPerModelCall: 2000 });
 }));
