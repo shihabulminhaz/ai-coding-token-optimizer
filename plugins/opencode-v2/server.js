@@ -32,6 +32,13 @@ function textOf(result) {
 // Rewrites the text the model sees (content parts) and the structured output's text field.
 function mapText(result, fn) {
   let changed = false;
+  if (typeof result?.content === "string") {
+    const t = fn(result.content);
+    if (t !== result.content) {
+      result.content = t;
+      changed = true;
+    }
+  }
   if (Array.isArray(result?.content)) {
     result.content = result.content.map((p) => {
       if (p?.type !== "text" || typeof p.text !== "string") return p;
@@ -107,7 +114,7 @@ export function createPlugin() {
         if (!input) return;
 
         if (SHELL_TOOLS.has(e.tool)) {
-          if (flag("allow-install")) return;
+          const allowInstall = flag("allow-install"); // lifts only the install/download rule
           const cwd = input.workdir || input.cwd || root;
           // A fresh worktree has no node_modules; borrow main's (same lockfile) before judging npx.
           let deps = null;
@@ -117,7 +124,7 @@ export function createPlugin() {
           }
           const why = blockedReason(input.command, {
             cwd,
-            blockInstall: cfg.blockInstall,
+            blockInstall: cfg.blockInstall && !allowInstall,
             blockDevServer: cfg.blockDevServer,
             blockBuild: cfg.blockBuild || flag("block-build")
           });
@@ -204,8 +211,16 @@ export function createPlugin() {
             await record({ kind: "read-deduped", session: e.sessionID, beforeChars: before, afterChars: note.length });
             return;
           }
+          // Remember only what was really delivered: the host may cut a read short (output.next says
+          // where it stopped). Unknown truncation = remember nothing, so a later read is never hidden.
+          const out = e.result.output && typeof e.result.output === "object" ? e.result.output : {};
+          let end = p.end;
+          if (Number.isFinite(out.next) && out.next > p.start) end = Math.min(end, out.next);
+          else if (out.truncated === true || e.result.metadata?.truncated === true) {
+            if (!Number.isFinite(out.next)) return;
+          }
           const list = s.reads.get(p.abs) || [];
-          list.push({ start: p.start, end: p.end, mtimeMs: p.mtimeMs, call: s.calls, at: Date.now() });
+          list.push({ start: p.start, end, mtimeMs: p.mtimeMs, call: s.calls, at: Date.now() });
           s.reads.set(p.abs, list.slice(-8));
           return;
         }

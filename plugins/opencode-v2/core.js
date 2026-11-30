@@ -69,7 +69,8 @@ export function toolMatcher(patterns) {
 export function psFix(command) {
   if (typeof command !== "string") return command;
   if (/\b(bash|sh|zsh|wsl)(\.exe)?\s+(-\w*c|--)\s/i.test(command)) return command; // a real Unix shell runs it
-  return command
+  const { masked, restore } = maskQuotes(command); // text inside quotes/here-strings is data: never rewritten
+  const fixed = masked
     .replace(/\|\s*tail\s+(?:-n\s*)?-?(\d+)\b/g, "| Select-Object -Last $1")
     .replace(/\|\s*tail\b(?!\s*-)/g, "| Select-Object -Last 10")
     .replace(/\|\s*head\s+(?:-n\s*)?-?(\d+)\b/g, "| Select-Object -First $1")
@@ -79,6 +80,7 @@ export function psFix(command) {
       const f = flags.replace(/\s+/g, "");
       return `| Select-String -Pattern ${pat}${/i/.test(f) ? "" : " -CaseSensitive"}${/F/.test(f) ? " -SimpleMatch" : ""}${/v/.test(f) ? " -NotMatch" : ""}`;
     });
+  return fixed === masked ? command : restore(fixed);
 }
 
 export function segments(command) {
@@ -126,9 +128,39 @@ export function maskQuotes(command) {
   const keep = (m) => `"__Q${saved.push(m) - 1}__"`;
   const masked = String(command)
     .replace(/@'[\s\S]*?'@|@"[\s\S]*?"@/g, keep)
-    .replace(/"(?:[^"`\\]|[`\\].)*"|'[^']*'/g, keep);
+    // A double-quoted string with $( ... ) runs that command in PowerShell, so it stays visible.
+    .replace(/"(?:[^"`\\]|[`\\].)*"|'[^']*'/g, (m) => (m.startsWith('"') && m.includes("$(") ? m : keep(m)));
   const unmask = (t) => t.replace(/"__Q(\d+)__"/g, (_, i) => saved[Number(i)]).replace(/^["']|["']$/g, "");
-  return { masked, unmask };
+  const restore = (t) => t.replace(/"__Q(\d+)__"/g, (_, i) => saved[Number(i)]);
+  return { masked, unmask, restore };
+}
+
+// Commands that run inside another command: `bash -c "..."`, `powershell -Command "..."`, `$( ... )`.
+const NESTED_SHELL = /\b(?:bash|sh|zsh|wsl|powershell|pwsh|cmd)(?:\.exe)?\b[^|;&]*?\s(?:-c|-Command|\/c|--)\s+(?:"((?:[^"`\\]|[`\\].)*)"|'([^']*)')/gi;
+export function nestedCommands(command) {
+  const out = [];
+  for (const m of String(command).matchAll(NESTED_SHELL)) out.push(m[1] ?? m[2]);
+  for (const m of String(command).matchAll(/\$\(([^()]*)\)/g)) out.push(m[1]);
+  return out.filter((c) => c && c !== command);
+}
+
+// `npm --prefix web install`, `pnpm -C web add x`, `npm "install"`: skip flags, read the subcommand.
+const PM = /^(npm|pnpm|yarn|bun|cnpm)(\.cmd|\.exe)?$/i;
+const PM_ARG_FLAGS = /^(--prefix|-C|--cwd|--dir|--filter|-F|-w|--workspace)$/;
+const PM_INSTALL = /^(install|i|ci|add|update|upgrade|up)$/i;
+function pmInstalls(seg, unmask = (t) => t) {
+  const words = seg.replace(/^&\s*/, "").split(/\s+/).filter(Boolean);
+  if (!PM.test(words[0] || "")) return false;
+  for (let i = 1; i < words.length; i++) {
+    const w = unmask(words[i]);
+    if (PM_ARG_FLAGS.test(w)) {
+      i++;
+      continue;
+    }
+    if (w.startsWith("-")) continue;
+    return PM_INSTALL.test(w);
+  }
+  return false;
 }
 
 const CD = /^(?:cd|chdir|pushd|Set-Location|sl)(?:\s+-Path)?\s+(\S.*?)\s*$/i;
@@ -144,7 +176,7 @@ function walk(command, cwd, visit) {
       if (dir) dir = resolve(dir, unmask(cd[1]));
       continue;
     }
-    const r = visit?.(seg, dir);
+    const r = visit?.(seg, dir, unmask);
     if (r) return r;
   }
   return { dir };
@@ -157,9 +189,15 @@ export function commandDir(command, cwd) {
 
 export function blockedReason(command, { cwd, blockInstall = true, blockDevServer = true, blockBuild = false } = {}) {
   if (typeof command !== "string" || !command.trim()) return null;
-  const found = walk(command, cwd, (seg, dir) => {
+  const opts = { cwd, blockInstall, blockDevServer, blockBuild };
+  for (const inner of nestedCommands(command)) {
+    const why = blockedReason(inner, opts);
+    if (why) return why;
+  }
+  const found = walk(command, cwd, (seg, dir, unmask) => {
     if (TEXT_ONLY.test(seg)) return null;
     if (blockInstall) {
+      if (pmInstalls(seg, unmask)) return { why: "package install" };
       for (const r of INSTALL_RULES) if (r.re.test(seg)) return { why: r.why };
       if (npxDownloads(seg, dir)) return { why: "package download (npx package not installed locally)" };
     }
@@ -232,9 +270,21 @@ export function compact(text, opts = {}) {
   if (out.length > o.maxChars) {
     const keepHead = Math.floor(o.maxChars * 0.4);
     const keepTail = Math.floor(o.maxChars * 0.5);
+    // Keep error-looking lines from the cut part (each shortened), so a lone diagnostic is never lost.
+    const middle = out.slice(keepHead, out.length - keepTail);
+    const kept = [];
+    let used = 0;
+    for (const l of middle.split("\n")) {
+      if (!SIGNAL.test(l) || kept.length >= o.middleHits) continue;
+      const short = l.length > 300 ? l.slice(0, 300) + " ..." : l;
+      if (used + short.length > 3000) break;
+      kept.push(short);
+      used += short.length + 1;
+    }
     out =
       out.slice(0, keepHead) +
-      `\n[... ${out.length - keepHead - keepTail} characters omitted by ai-coding-token-optimizer (${raw.length} lines total). Narrow the command or the range ...]\n` +
+      `\n[... ${middle.length} characters omitted by ai-coding-token-optimizer (${raw.length} lines total). Narrow the command or the range ...]\n` +
+      (kept.length ? "[... error/warning lines from the omitted part ...]\n" + kept.join("\n") + "\n" : "") +
       out.slice(-keepTail);
   }
   return out.length < text.length ? out : text;

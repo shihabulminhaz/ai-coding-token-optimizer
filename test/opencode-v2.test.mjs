@@ -274,3 +274,51 @@ test("oc2 hooks: a compaction event resets the read memory, so no false 'already
   await new Promise((r) => setTimeout(r, 10));
   assert.equal((await call("d")).length, 3000, "after compaction the full text is sent");
 }));
+
+test("oc2 (review): psFix never rewrites quoted text", () => {
+  assert.equal(core.psFix("Write-Output 'keep | head -n 5 literal'"), "Write-Output 'keep | head -n 5 literal'");
+  assert.equal(core.psFix('npx tsc | grep -i "a | tail -n 2"'), 'npx tsc | Select-String -Pattern "a | tail -n 2"');
+});
+
+test("oc2 (review): a lone diagnostic survives the maxChars cut", () => {
+  const lines = Array.from({ length: 110 }, (_, i) => (i === 55 ? "ERROR UNIQUE_DIAGNOSTIC src/f.ts:7:3" : "x".repeat(500) + i));
+  const out = core.compact(lines.join("\n"));
+  assert.ok(out.includes("UNIQUE_DIAGNOSTIC src/f.ts:7:3"));
+  assert.ok(out.length < 26000);
+});
+
+test("oc2 (review): installs behind flags, nested shells and $( ) are caught", () => {
+  const r = (c) => core.blockedReason(c, { cwd: process.cwd() });
+  for (const c of ["npm --prefix web install", 'npm "install"', 'bash -c "npm install"', 'powershell -Command "npm ci"', 'Write-Output "$(npm install)"', "pnpm -C web add zod"])
+    assert.ok(r(c), "should block: " + c);
+  for (const c of ["npm --prefix web test", 'Write-Output "npm install is slow"', "npm run lint"]) assert.equal(r(c), null, "should allow: " + c);
+});
+
+test("oc2 (review): read memory records only the delivered range", () => withDir(async (dir) => {
+  const file = join(dir, "big.txt");
+  await writeFile(file, "x".repeat(5000));
+  const hooks = {};
+  await createPlugin().setup({ location: { directory: dir }, options: {}, tool: { hook: async (n, cb) => ((hooks[n] = cb), {}) } });
+  const read = async (id, input, output) => {
+    const before = { tool: "read", sessionID: "s1", id, input };
+    await hooks["execute.before"](before);
+    const after = { ...before, status: "completed", result: { output, content: [{ type: "text", text: "y".repeat(3000) }] } };
+    await hooks["execute.after"](after);
+    return after.result.content[0].text;
+  };
+  // asked for 2000 lines, host delivered only up to line 120
+  await read("a", { path: file }, { type: "text-page", offset: 0, truncated: true, next: 120 });
+  assert.equal((await read("b", { path: file, offset: 150, limit: 10 }, { type: "text-page", offset: 150 })).length, 3000, "unseen range is sent");
+}));
+
+test("oc2 (review): string content is trimmed too; allow-install does not lift the dev-server block", () => withDir(async (dir) => {
+  const hooks = {};
+  await createPlugin().setup({ location: { directory: dir }, options: { maxLines: 10, head: 2, tail: 2 }, tool: { hook: async (n, cb) => ((hooks[n] = cb), {}) } });
+  const after = { tool: "shell", sessionID: "s", id: "x", input: {}, status: "completed", result: { content: Array.from({ length: 100 }, (_, i) => "l" + i).join("\n") } };
+  await hooks["execute.after"](after);
+  assert.match(after.result.content, /lines omitted/);
+  await mkdir(join(dir, ".opencode"), { recursive: true });
+  await writeFile(join(dir, ".opencode", "allow-install"), "");
+  await hooks["execute.before"]({ tool: "shell", sessionID: "s", id: "y", input: { command: "npm install x" } });
+  await assert.rejects(hooks["execute.before"]({ tool: "shell", sessionID: "s", id: "z", input: { command: "npm run dev" } }), /dev server/);
+}));
