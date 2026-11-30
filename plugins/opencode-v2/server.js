@@ -17,7 +17,7 @@
 import { appendFile, mkdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { LOCK_FILE, blockedReason, compact, psFix, settings, toolMatcher } from "./core.js";
+import { LOCK_FILE, blockedReason, commandDir, compact, ensureNodeModules, psFix, settings, toolMatcher } from "./core.js";
 
 const READ_TOOLS = new Set(["read"]);
 const SHELL_TOOLS = new Set(["shell", "bash"]);
@@ -80,6 +80,20 @@ export function createPlugin() {
       }
       const sessions = new Map();
       const pending = new Map();
+      // After a compaction the earlier reads are only a summary: forget them, or the read guard would
+      // answer "already in your context" for text that is gone (costing the agent an extra turn).
+      if (typeof ctx.event?.subscribe === "function") {
+        (async () => {
+          try {
+            for await (const ev of ctx.event.subscribe({ types: ["session.compaction.ended"] })) {
+              const id = ev?.properties?.sessionID ?? ev?.data?.sessionID ?? ev?.sessionID;
+              if (id) sessions.delete(id);
+              else sessions.clear();
+              await record({ kind: "reads-reset", session: id ?? null });
+            }
+          } catch {}
+        })();
+      }
       const state = (id) => {
         const key = id || "default";
         if (!sessions.has(key)) sessions.set(key, { calls: 0, reads: new Map(), noted: null });
@@ -94,14 +108,35 @@ export function createPlugin() {
 
         if (SHELL_TOOLS.has(e.tool)) {
           if (flag("allow-install")) return;
+          const cwd = input.workdir || input.cwd || root;
+          // A fresh worktree has no node_modules; borrow main's (same lockfile) before judging npx.
+          let deps = null;
+          if (cfg.linkNodeModules) {
+            deps = ensureNodeModules(commandDir(input.command, cwd));
+            if (deps === "linked") await record({ kind: "node-modules-linked", session: e.sessionID });
+          }
           const why = blockedReason(input.command, {
-            cwd: input.workdir || input.cwd || root,
+            cwd,
             blockInstall: cfg.blockInstall,
             blockDevServer: cfg.blockDevServer,
             blockBuild: cfg.blockBuild || flag("block-build")
           });
           if (!why) return;
           await record({ kind: "blocked", why, session: e.sessionID, agent: e.agent });
+          if (deps === "linked" || deps === "present") {
+            throw new Error(
+              `Blocked by ai-coding-token-optimizer (${why}). node_modules is ready in this folder` +
+                (deps === "linked" ? " (linked from the main checkout, identical lockfile)" : "") +
+                ". Do not install anything: skip this step and run your check directly (for example `npx tsc --noEmit`)."
+            );
+          }
+          if (deps === "lock-differs" || deps === "no-source") {
+            throw new Error(
+              `Blocked by ai-coding-token-optimizer (${why}). node_modules is missing here and cannot be borrowed (` +
+                (deps === "lock-differs" ? "this branch's lockfile differs from main" : "no main checkout with node_modules") +
+                "). Do not retry installs or npx: finish the code change, skip local typecheck/tests, and say in your report that dependencies must be installed by the owner (CI will still check the PR)."
+            );
+          }
           throw new Error(
             `Blocked by ai-coding-token-optimizer (${why}). Dependencies are already installed; do not install or download packages. ` +
               "Use what the project already has (for example `npx tsc --noEmit` or `npx eslint <changed files>`). " +

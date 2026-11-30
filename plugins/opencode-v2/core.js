@@ -1,6 +1,7 @@
 // ai-coding-token-optimizer — pure helpers for the OpenCode 2.x plugin (no OpenCode imports, so
 // they run under plain Node for tests).
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, symlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 
 // Commands that install or download packages. Matched per command segment (split on ; && || |).
@@ -40,6 +41,7 @@ export const DEFAULTS = Object.freeze({
   blockBuild: false,
   readGuard: true,
   fixPowerShell: true,
+  linkNodeModules: false, // borrow the main checkout's node_modules (junction) in a worktree with the same lockfile
   compact: true
 });
 
@@ -116,25 +118,83 @@ export function npxDownloads(segment, cwd) {
   return false;
 }
 
-export function blockedReason(command, { cwd, blockInstall = true, blockDevServer = true, blockBuild = false } = {}) {
-  if (typeof command !== "string" || !command.trim()) return null;
+// Replace quoted text and here-strings with placeholders so text the command only prints, searches
+// for or passes to another program (`Select-String -Pattern "npm ci"`, `node -e "..."`) is not
+// treated as a command. `unmask` restores a placeholder (used for `cd "path"`).
+export function maskQuotes(command) {
+  const saved = [];
+  const keep = (m) => `"__Q${saved.push(m) - 1}__"`;
+  const masked = String(command)
+    .replace(/@'[\s\S]*?'@|@"[\s\S]*?"@/g, keep)
+    .replace(/"(?:[^"`\\]|[`\\].)*"|'[^']*'/g, keep);
+  const unmask = (t) => t.replace(/"__Q(\d+)__"/g, (_, i) => saved[Number(i)]).replace(/^["']|["']$/g, "");
+  return { masked, unmask };
+}
+
+const CD = /^(?:cd|chdir|pushd|Set-Location|sl)(?:\s+-Path)?\s+(\S.*?)\s*$/i;
+
+// Visits each command segment with the directory it runs in (following `cd sub`, `Set-Location sub`,
+// `pushd sub`), so `cd web && npx next lint` finds web/node_modules.
+function walk(command, cwd, visit) {
+  const { masked, unmask } = maskQuotes(command);
   let dir = cwd;
-  for (const seg of segments(command)) {
-    // Follow `cd sub`, `Set-Location sub`, `pushd sub` so `cd web && npx next lint` finds web/node_modules.
-    const cd = seg.match(/^(?:cd|chdir|pushd|Set-Location|sl)(?:\s+-Path)?\s+["']?([^"']+?)["']?\s*$/i);
+  for (const seg of segments(masked)) {
+    const cd = seg.match(CD);
     if (cd) {
-      if (dir) dir = resolve(dir, cd[1]);
+      if (dir) dir = resolve(dir, unmask(cd[1]));
       continue;
     }
-    if (TEXT_ONLY.test(seg)) continue;
-    if (blockInstall) {
-      for (const r of INSTALL_RULES) if (r.re.test(seg)) return r.why;
-      if (npxDownloads(seg, dir)) return "package download (npx package not installed locally)";
-    }
-    if (blockDevServer) for (const r of DEV_RULES) if (r.re.test(seg)) return r.why;
-    if (blockBuild) for (const r of BUILD_RULES) if (r.re.test(seg)) return r.why;
+    const r = visit?.(seg, dir);
+    if (r) return r;
   }
-  return null;
+  return { dir };
+}
+
+// The directory a command finally runs in (after its `cd` segments).
+export function commandDir(command, cwd) {
+  return walk(command, cwd, null).dir;
+}
+
+export function blockedReason(command, { cwd, blockInstall = true, blockDevServer = true, blockBuild = false } = {}) {
+  if (typeof command !== "string" || !command.trim()) return null;
+  const found = walk(command, cwd, (seg, dir) => {
+    if (TEXT_ONLY.test(seg)) return null;
+    if (blockInstall) {
+      for (const r of INSTALL_RULES) if (r.re.test(seg)) return { why: r.why };
+      if (npxDownloads(seg, dir)) return { why: "package download (npx package not installed locally)" };
+    }
+    if (blockDevServer) for (const r of DEV_RULES) if (r.re.test(seg)) return { why: r.why };
+    if (blockBuild) for (const r of BUILD_RULES) if (r.re.test(seg)) return { why: r.why };
+    return null;
+  });
+  return found.why ?? null;
+}
+
+const LOCKS = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
+
+// A git worktree without node_modules can borrow the main checkout's node_modules through a
+// directory junction (no extra disk), but only when its lockfile is byte-identical.
+// Returns "present" | "linked" | "lock-differs" | "no-source" | "not-node".
+export function ensureNodeModules(dir, { gitCommonDir } = {}) {
+  if (!dir || !existsSync(join(dir, "package.json"))) return "not-node";
+  if (existsSync(join(dir, "node_modules"))) return "present";
+  let common;
+  try {
+    common = gitCommonDir ? gitCommonDir(dir) : execFileSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
+  } catch {
+    return "no-source";
+  }
+  const main = dirname(resolve(common));
+  if (!main || resolve(main) === resolve(dir) || !existsSync(join(main, "node_modules"))) return "no-source";
+  const lock = LOCKS.find((f) => existsSync(join(dir, f)));
+  if (!lock || !existsSync(join(main, lock))) return "lock-differs";
+  if (!readFileSync(join(dir, lock)).equals(readFileSync(join(main, lock)))) return "lock-differs";
+  try {
+    symlinkSync(join(main, "node_modules"), join(dir, "node_modules"), "junction");
+  } catch (e) {
+    if (!existsSync(join(dir, "node_modules"))) return "no-source";
+  }
+  return "linked";
 }
 
 const SIGNAL = /\b(error|err!|fail(ed|ure)?|exception|cannot|could not|not found|undefined|warning|panic|traceback|assert)\b|✖|✗|×|\bTS\d{4}\b|:\d+:\d+/i;
