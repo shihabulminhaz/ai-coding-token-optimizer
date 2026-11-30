@@ -1,0 +1,20 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "node \"/path/to/ai-coding-token-optimizer/plugins/claude-code/hooks.mjs\"", "timeout": 10 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "node \"/path/to/ai-coding-token-optimizer/plugins/claude-code/hooks.mjs\"", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}
