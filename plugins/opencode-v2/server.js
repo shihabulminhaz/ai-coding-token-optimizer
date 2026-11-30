@@ -18,7 +18,7 @@ import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { LOCK_FILE, blockedReason, commandDir, compact, ensureNodeModules, psFix, settings, toolMatcher } from "./core.js";
+import { LOCK_FILE, blockedReason, commandDir, compact, ensureNodeModules, outputFingerprint, psFix, settings, toolMatcher, workspaceFingerprint } from "./core.js";
 
 const READ_TOOLS = new Set(["read"]);
 const SHELL_TOOLS = new Set(["shell", "bash"]);
@@ -228,6 +228,34 @@ export function createPlugin() {
           list.push({ start: p.start, end, mtimeMs: p.mtimeMs, call: s.calls, at: Date.now() });
           s.reads.set(p.abs, list.slice(-8));
           return;
+        }
+        // Same failing command, same output, nothing changed in the working tree since: point back to
+        // the earlier output instead of sending it again. Running it once more returns the full text.
+        if (cfg.dedupeRepeatedFailures && SHELL_TOOLS.has(e.tool) && typeof e.input?.command === "string") {
+          const out = e.result.output && typeof e.result.output === "object" ? e.result.output : {};
+          const exit = out.exitCode ?? e.result.metadata?.exit;
+          const text = textOf(e.result);
+          const s = state(e.sessionID);
+          const key = `${commandDir(e.input.command, e.input.workdir || root)}|${e.input.command.trim()}`;
+          s.failures ??= new Map();
+          if (typeof exit === "number" && exit !== 0 && text.length > 400) {
+            const ws = workspaceFingerprint(commandDir(e.input.command, e.input.workdir || root));
+            const fp = outputFingerprint(text);
+            const prev = s.failures.get(key);
+            const same = ws && prev && prev.ws === ws && prev.fp === fp && prev.exit === exit && Date.now() - prev.at < cfg.dedupeWithinMs;
+            if (same && !prev.noted) {
+              prev.noted = true;
+              const note =
+                `[ai-coding-token-optimizer] Same failure as shell call #${prev.call} (same command, exit code ${exit}, same output) and no file changed since, so the output was not sent again: it is above. ` +
+                "Fix the cause first. If you no longer have that output (for example after a summary), run the same command again and the full output will be returned.";
+              mapText(e.result, () => note);
+              await record({ kind: "failure-deduped", session: e.sessionID, beforeChars: text.length, afterChars: note.length });
+              return;
+            }
+            s.failures.set(key, { ws, fp, exit, call: s.calls, at: Date.now(), noted: false });
+          } else {
+            s.failures.delete(key);
+          }
         }
         if (NEVER_COMPACT.has(e.tool) || !cfg.compact || flag("no-compact")) return;
         const opts = SHELL_TOOLS.has(e.tool) ? cfg : { ...cfg, maxLines: cfg.otherMaxLines };

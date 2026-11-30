@@ -31,6 +31,23 @@ A plain string entry (`"plugins": ["<dir>"]`) works too. Restart OpenCode after 
 - **Read guard** (from v1): widens ranges under `readMinLines`, refuses whole lock-file reads, and
   replaces an unchanged range read again within `dedupeWithinCalls` calls with a short note (reading
   it once more returns the full text).
+- **Error blocks, not error lines** (`diagnostics`, on by default, `diagnostics.js`): long output with
+  tsc, ESLint, node test (spec/TAP), Vitest, Jest, Next build, Python or PowerShell errors is reduced
+  to every complete error block (path, message, test name, expected/actual, cause chain, first project
+  frame; internal stack frames hidden; identical blocks collapsed) plus one line telling the agent
+  which file ranges to read. Unknown formats fall back to head + tail + error lines. Measured on 13
+  outputs (8 synthetic + 5 real): 102,333 raw chars -> 35,487 with the old trimming (which lost the
+  needed detail in 10 of 13) -> 19,660 with blocks (nothing lost). Real OpenCode 2.3 run: a failing
+  `node --test` (212 lines, 5.6K chars) reached the model as 1.8K chars and it named both
+  failing tests with file:line in one step.
+- **Repeated failures** (`dedupeRepeatedFailures`, opt-in): the same command failing with the same
+  output (timings ignored) while nothing in the git working tree changed is answered with "same
+  failure as call N"; running it once more returns the full output. Any file change, a different
+  output or exit code, or a success resets it.
+
+Install into a project with the CLI: `init . --with-opencode-plugin` copies the plugin to
+`.opencode/plugins/ai-coding-token-optimizer/`, which OpenCode 2.x loads by itself (no `opencode.json`
+edit). Verified with a real OpenCode 2.3 run.
 
 ## Biggest saving: trim the fixed context
 

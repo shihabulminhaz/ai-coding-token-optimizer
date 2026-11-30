@@ -1,7 +1,9 @@
 // ai-coding-token-optimizer — pure helpers for the OpenCode 2.x plugin (no OpenCode imports, so
 // they run under plain Node for tests).
-import { existsSync, readFileSync, symlinkSync } from "node:fs";
+import { existsSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { renderDiagnostics } from "./diagnostics.js";
 import { dirname, join, resolve } from "node:path";
 
 // Commands that install or download packages. Matched per command segment (split on ; && || |).
@@ -41,6 +43,8 @@ export const DEFAULTS = Object.freeze({
   blockBuild: false,
   readGuard: true,
   fixPowerShell: true,
+  diagnostics: true, // keep whole error blocks + file:line hints when compacting long output
+  dedupeRepeatedFailures: false, // "same failure as before, nothing changed" for identical failing reruns
   linkNodeModules: false, // borrow the main checkout's node_modules (junction) in a worktree with the same lockfile
   compact: true
 });
@@ -208,6 +212,39 @@ export function blockedReason(command, { cwd, blockInstall = true, blockDevServe
   return found.why ?? null;
 }
 
+// Fingerprint of the working tree for "nothing changed since the last failing run": HEAD + the
+// content hash of every changed/untracked file git reports. null when git is unavailable (then the
+// caller must not dedupe).
+export function workspaceFingerprint(dir) {
+  if (!dir) return null;
+  try {
+    const git = (args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, maxBuffer: 8 * 1024 * 1024 });
+    const head = git(["rev-parse", "HEAD"]).trim();
+    const top = git(["rev-parse", "--show-toplevel"]).trim();
+    const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+    const h = createHash("sha1").update(head + "\0" + status);
+    const files = status.split("\0").filter(Boolean).map((e) => e.slice(3)).slice(0, 300);
+    for (const f of files) {
+      try {
+        const p = join(top, f);
+        h.update(f + "\0" + (statSync(p).size <= 4 * 1024 * 1024 ? createHash("sha1").update(readFileSync(p)).digest("hex") : String(statSync(p).mtimeMs)));
+      } catch {
+        h.update(f + "\0gone");
+      }
+    }
+    return h.digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+// Output identity for repeated failures: ignore timings so "same failure" is recognised.
+export function outputFingerprint(text) {
+  return createHash("sha1")
+    .update(String(text).replace(/\d+(\.\d+)?\s?m?s\b/g, "#").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z?/g, "#"))
+    .digest("hex");
+}
+
 const LOCKS = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
 
 // A git worktree without node_modules can borrow the main checkout's node_modules through a
@@ -251,6 +288,12 @@ export function compact(text, opts = {}) {
     while (j + 1 < raw.length && raw[j + 1] === raw[i]) j++;
     lines.push(j > i ? `${raw[i]}  [x${j - i + 1}]` : raw[i]);
     i = j;
+  }
+  // Long output with recognisable error blocks (tsc, ESLint, tests, Next, Python, PowerShell): keep
+  // each block whole plus a "read file:line" hint, instead of sampling single lines.
+  if (o.diagnostics && (lines.length > o.maxLines || text.length > o.maxChars)) {
+    const d = renderDiagnostics(lines, { maxChars: o.maxChars, headLines: Math.min(5, o.head), tailLines: Math.min(15, o.tail) });
+    if (d && d.length < text.length) return d;
   }
   let out;
   if (lines.length > o.maxLines) {

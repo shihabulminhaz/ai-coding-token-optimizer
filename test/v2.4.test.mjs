@@ -57,7 +57,8 @@ test("v2.4: --with-kilo-plugin installs the plugin, persists, and uninstall remo
   const { stdout: hint } = await run(["init", dir, "--dry-run"]);
   assert.match(hint, /Kilo Code detected/);
   await run(["init", dir, "--with-kilo-plugin"]);
-  assert.equal(await readFile(join(dir, PLUGIN), "utf8"), await readFile(join(process.cwd(), "plugins", "kilo", "ai-coding-token-optimizer.js"), "utf8"));
+  const source = await readFile(join(process.cwd(), "plugins", "kilo", "ai-coding-token-optimizer.js"), "utf8");
+  assert.equal(await readFile(join(dir, PLUGIN), "utf8"), source.replace('"../opencode-v2/core.js"', '"../ai-coding-token-optimizer/core.js"'));
   await run(["init", dir]);
   const manifest = JSON.parse(await readFile(join(dir, ".ai-coding-token-optimizer.json"), "utf8"));
   assert.equal(manifest.options.kiloPlugin, true);
@@ -75,8 +76,12 @@ test("v2.4: kilo plugin exports exactly one plugin function", async () => {
 
 test("v2.4: kilo plugin blocks installs/dev servers (build opt-in), honours the allow file, and logs numbers only", () => withProject(async (dir) => {
   const { AiCodingTokenOptimizer: P } = await import(pathToFileURL(join(process.cwd(), "plugins", "kilo", "ai-coding-token-optimizer.js")).href);
+  // A real project has its tools in node_modules/.bin; npx of a tool that is not there would download it.
+  await mkdir(join(dir, "node_modules", ".bin"), { recursive: true });
+  for (const bin of ["tsc", "eslint", "next"]) await writeFile(join(dir, "node_modules", ".bin", bin), "");
   const hooks = await P({ directory: dir });
   const before = (command, tool = "bash") => hooks["tool.execute.before"]({ tool, sessionID: "s1" }, { args: { command } });
+  await assert.rejects(before("npx some-cli-not-installed"), /package download/);
   for (const cmd of ["npm install", "npm i lodash", "npm ci", "pnpm add zod", "yarn install", "bun install", "npm run dev", "pnpm dev", "npm.cmd install"]) {
     await assert.rejects(before(cmd), /Blocked by ai-coding-token-optimizer/, cmd);
   }

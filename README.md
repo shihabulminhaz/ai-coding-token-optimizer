@@ -106,14 +106,34 @@ It never changes files and never touches edit/search tools. Allow a blocked comm
 
 Measured on the same task and model (960-file Next.js project): v2.4 plugin + rules used 21% fewer tokens than the baseline and 33% fewer than v2.3; shell output fell from ~20K to ~3K tokens. One run per condition, so treat it as indicative.
 
-### Claude Code hooks (opt-in, manual)
+The Kilo plugin shares its command policy and output trimming with the OpenCode 2.x plugin; `init`
+copies that shared code to `.kilo/ai-coding-token-optimizer/` (re-run `init . --with-kilo-plugin` in a
+project to update an older copy).
+
+### OpenCode 2.x plugin (opt-in)
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-opencode-plugin
+```
+
+Copies the plugin to `.opencode/plugins/ai-coding-token-optimizer/` (OpenCode 2.x loads it by itself). Blocks installs/downloads and dev servers, keeps whole error blocks with file:line hints in long output, read guard. Details and options: [plugins/opencode-v2/README.md](plugins/opencode-v2/README.md).
+
+### Claude Code hooks (opt-in)
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-claude-hooks
+```
+
+Copies the hooks to `.claude/hooks/ai-coding-token-optimizer/` and adds Bash `PreToolUse`/`PostToolUse` entries to `.claude/settings.json` (other settings and hooks are kept; `uninstall` removes only these). Verified with real `claude -p` runs: installs are denied; long output of a successful command is trimmed (2,590 -> 832 chars). **Limit:** Claude Code does not let hooks replace the output of a *failed* command (`PostToolUseFailure` can only add context), so failing test/build output reaches Claude untrimmed; rewriting the command before it runs would change which permission rules match, so the adapter does not do it.
+
+### Claude Code hooks: what they do
 
 `plugins/claude-code/hooks.mjs` is a Claude Code [hooks](https://code.claude.com/docs/en/hooks) adapter that reuses the OpenCode v2 policy core. For the Bash tool only:
 - **PreToolUse:** package installs, downloads (`npx` of a package not installed locally) and dev servers are denied (`permissionDecision: "deny"`) with the reason shown to Claude. Everything else goes through the normal permission flow. Commands are never rewritten.
 - **PostToolUse:** long `stdout`/`stderr` is compacted (head, tail, error lines from the middle, repeated lines collapsed) through `hookSpecificOutput.updatedToolOutput`, keeping the Bash result shape (`stdout`, `stderr`, `interrupted`, `isImage`). Failed calls (string results) and images are left alone. The command already ran; only what Claude sees is shorter.
 - No read guard, so nothing needs a `PostCompact` reset.
 
-It is not installed by `init`. To try it, merge the `hooks` block from [`plugins/claude-code/settings.example.json`](plugins/claude-code/settings.example.json) into a project's `.claude/settings.json` (or `.claude/settings.local.json`) and change the path to this checkout. Per project: `.claude/allow-install` lets blocked commands through for one task; `.claude/no-compact` turns trimming off. Any hook error fails open (no output, exit 0).
+To install by hand instead, merge the `hooks` block from [`plugins/claude-code/settings.example.json`](plugins/claude-code/settings.example.json) into a project's `.claude/settings.json` (or `.claude/settings.local.json`) and change the path to this checkout. Per project: `.claude/allow-install` lets blocked commands through for one task; `.claude/no-compact` turns trimming off. Any hook error fails open (no output, exit 0).
 
 ### Other tools (Tokenade, RTK, snip)
 - **Tokenade** installs a real Kilo/OpenCode plugin and compacts more than shell output (file reads, MCP, web). If you install it, do not also enable `--with-kilo-plugin` compaction (create `.kilo/no-compact`); the install/build guard can stay.

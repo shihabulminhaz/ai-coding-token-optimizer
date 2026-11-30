@@ -23,60 +23,24 @@ import { appendFile, mkdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
-const BLOCK_RULES = [
-  { re: /\b(npm|pnpm|yarn|bun|cnpm)(\.cmd|\.exe)?\s+(install|i|ci|add|update|upgrade)\b/i, why: "package install" },
-  { re: /\bnpx\s+--yes\s+npm\b|\bcorepack\s+install\b/i, why: "package install" },
-  { re: /\b(npm|pnpm|yarn|bun)(\.cmd|\.exe)?\s+(run\s+)?(dev|start|serve|preview)\b/i, why: "dev server (never exits)" },
-  { re: /\b(npx\s+)?(next|vite|nuxt|astro)\s+(dev|start|preview)\b/i, why: "dev server (never exits)" }
-];
-const BUILD_BLOCK_RULES = [
-  { re: /\b(npm|pnpm|yarn|bun)(\.cmd|\.exe)?\s+(run\s+)?build\b/i, why: "full build" },
-  { re: /\b(npx(\.cmd)?\s+)?(next|vite|nuxt|astro|remix|ng|turbo)\s+build\b/i, why: "full build" }
-];
-const MAX_LINES = 80;
-const HEAD = 25;
-const TAIL = 40;
-const MAX_MIDDLE_HITS = 30;
-const SIGNAL = /\b(error|err!|fail(ed|ure)?|exception|cannot|could not|not found|undefined|warning|panic|traceback|assert)\b|✖|✗|×|\bTS\d{4}\b|:\d+:\d+/i;
+// Command policy and output compaction are shared with the OpenCode 2.x plugin, so both hosts get the
+// same fixes (quoted text ignored, nested shells, npx downloads, whole error blocks kept). The
+// installer copies them next to this plugin and rewrites this import path.
+import { blockedReason as sharedBlockedReason, compact as sharedCompact } from "../opencode-v2/core.js";
+
 const READ_MIN_LINES = 250;
 const READ_DEFAULT_LINES = 2000; // OpenCode/Kilo read tool default when no limit is given
 const DEDUPE_WITHIN_CALLS = 12; // tool calls; covers a read->grep->edit->test cycle before context pruning
 const DEDUPE_WITHIN_MS = 10 * 60 * 1000;
 const MIN_DEDUPE_CHARS = 1500;
 const LOCK_FILE = /(^|[\\/])(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|deno\.lock|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|uv\.lock)$/i;
-// eslint-disable-next-line no-control-regex
-const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
-function blockedReason(command, { blockBuild = false } = {}) {
-  if (typeof command !== "string") return null;
-  for (const rule of BLOCK_RULES) if (rule.re.test(command)) return rule.why;
-  if (blockBuild) {
-    for (const rule of BUILD_BLOCK_RULES) if (rule.re.test(command)) return rule.why;
-  }
-  return null;
+function blockedReason(command, { blockBuild = false, cwd } = {}) {
+  return sharedBlockedReason(command, { cwd, blockBuild });
 }
 
 function compact(text) {
-  if (typeof text !== "string") return text;
-  const clean = text.replace(ANSI, "").replace(/\r\n?/g, "\n");
-  const raw = clean.split("\n");
-  // Collapse runs of identical lines (progress bars, repeated warnings).
-  const lines = [];
-  for (let i = 0; i < raw.length; i++) {
-    let j = i;
-    while (j + 1 < raw.length && raw[j + 1] === raw[i]) j++;
-    lines.push(j > i ? `${raw[i]}  [x${j - i + 1}]` : raw[i]);
-    i = j;
-  }
-  if (lines.length <= MAX_LINES) return lines.join("\n");
-  const head = lines.slice(0, HEAD);
-  const tail = lines.slice(-TAIL);
-  const middle = lines.slice(HEAD, lines.length - TAIL);
-  const hits = middle.filter((l) => SIGNAL.test(l));
-  const kept = hits.slice(0, MAX_MIDDLE_HITS);
-  const omitted = middle.length - kept.length;
-  const note = `[... ${omitted} of ${lines.length} lines omitted by ai-coding-token-optimizer${hits.length > kept.length ? `; ${hits.length - kept.length} more error/warning lines not shown` : ""}. Re-run a narrower command (one file, a filter, or a line range) if you need them ...]`;
-  return [...head, ...(kept.length ? ["[... error/warning lines from the omitted middle ...]", ...kept] : []), note, ...tail].join("\n");
+  return sharedCompact(text, { maxLines: 80, head: 25, tail: 40 });
 }
 
 function readRange(args) {
@@ -149,7 +113,7 @@ export const AiCodingTokenOptimizer = async ({ directory } = {}) => {
       }
       if (input?.tool !== "bash") return;
       const command = output?.args?.command;
-      const why = blockedReason(command, { blockBuild: existsSync(join(kiloDir, "block-build")) });
+      const why = blockedReason(command, { cwd: root, blockBuild: existsSync(join(kiloDir, "block-build")) });
       if (!why || existsSync(join(kiloDir, "allow-install"))) return;
       await record({ kind: "blocked", why, session: input.sessionID });
       throw new Error(

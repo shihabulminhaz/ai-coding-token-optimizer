@@ -37,6 +37,15 @@ const withSpeed = args.includes("--with-speed");
 const withRules = args.includes("--with-rules");
 const withKiloPlugin = args.includes("--with-kilo-plugin");
 const withIgnore = args.includes("--with-ignore");
+const withOpencodePlugin = args.includes("--with-opencode-plugin") || args.includes("--with-opencode-v2-plugin");
+const withClaudeHooks = args.includes("--with-claude-hooks");
+// OpenCode 2.x discovers plugin directories under .opencode/plugins/ by itself (no opencode.json edit).
+const OPENCODE_PLUGIN_DEST = ".opencode/plugins/ai-coding-token-optimizer";
+const CLAUDE_HOOKS_DEST = ".claude/hooks/ai-coding-token-optimizer";
+const RUNTIME_SHARED = ["core.js", "diagnostics.js"];
+const RUNTIME_PACKAGE_JSON = '{\n  "type": "module",\n  "private": true\n}\n';
+const CLAUDE_HOOK_COMMAND = 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/ai-coding-token-optimizer/hooks.mjs"';
+const CLAUDE_HOOK_MARK = "ai-coding-token-optimizer/hooks.mjs";
 
 const VERSION = "2.5.2";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1124,7 +1133,9 @@ async function init() {
     speed: withSpeed || Boolean(previous?.options?.speed),
     rules: withRules || Boolean(previous?.options?.rules),
     kiloPlugin: withKiloPlugin || Boolean(previous?.options?.kiloPlugin),
-    ignore: withIgnore || Boolean(previous?.options?.ignore)
+    ignore: withIgnore || Boolean(previous?.options?.ignore),
+    opencodePlugin: withOpencodePlugin || Boolean(previous?.options?.opencodePlugin),
+    claudeHooks: withClaudeHooks || Boolean(previous?.options?.claudeHooks)
   };
   const fullBlock = buildEntryBlock(p, options, evidence);
   // A pointer always names the file that actually received the full block, never a file that may not exist.
@@ -1178,8 +1189,14 @@ async function init() {
     await upsertManagedFile(join(target, ...BROWSER_CHECK_DEST.split("/")), helperText, created, createdState);
   }
   if (options.kiloPlugin) {
-    const pluginText = await readFile(join(PACKAGE_ROOT, ...KILO_PLUGIN_SRC), "utf8");
+    // The plugin shares its command policy and compaction with the OpenCode 2.x plugin; those files go
+    // to .kilo/ai-coding-token-optimizer/ (outside .kilo/plugin/, where Kilo loads every export as a plugin).
+    const pluginText = (await readFile(join(PACKAGE_ROOT, ...KILO_PLUGIN_SRC), "utf8")).replace('"../opencode-v2/core.js"', '"../ai-coding-token-optimizer/core.js"');
     await upsertManagedFile(join(target, ...KILO_PLUGIN_DEST.split("/")), pluginText, created, createdState);
+    for (const f of RUNTIME_SHARED) {
+      await upsertManagedFile(join(target, ".kilo", "ai-coding-token-optimizer", f), await readFile(join(PACKAGE_ROOT, "plugins", "opencode-v2", f), "utf8"), created, createdState);
+    }
+    await upsertManagedFile(join(target, ".kilo", "ai-coding-token-optimizer", "package.json"), RUNTIME_PACKAGE_JSON, created, createdState);
     // Keep the plugin activity log out of git status.
     const kiloGitignorePath = join(target, ".kilo", ".gitignore");
     const logEntry = "token-optimizer-log.jsonl";
@@ -1198,6 +1215,24 @@ async function init() {
     }
   } else if (existsSync(join(target, ".kilo")) || existsSync(join(target, ".kilocodeignore")) || existsSync(join(target, ".kilocode"))) {
     log("hint: Kilo Code detected. Add --with-kilo-plugin to block installs/dev servers and compact noisy command output.");
+  }
+  const runtimeSrc = (f) => readFile(join(PACKAGE_ROOT, "plugins", "opencode-v2", f), "utf8");
+  if (options.opencodePlugin) {
+    for (const f of ["server.js", ...RUNTIME_SHARED]) {
+      await upsertManagedFile(join(target, ...OPENCODE_PLUGIN_DEST.split("/"), f), await runtimeSrc(f), created, createdState);
+    }
+    await upsertManagedFile(join(target, ...OPENCODE_PLUGIN_DEST.split("/"), "package.json"), RUNTIME_PACKAGE_JSON, created, createdState);
+  } else if (existsSync(join(target, ".opencode")) || existsSync(join(target, "opencode.json"))) {
+    log("hint: OpenCode detected. Add --with-opencode-plugin (OpenCode 2.x) to block installs and compact noisy output.");
+  }
+  if (options.claudeHooks) {
+    const hooksText = (await readFile(join(PACKAGE_ROOT, "plugins", "claude-code", "hooks.mjs"), "utf8")).replace('"../opencode-v2/core.js"', '"./core.js"');
+    await upsertManagedFile(join(target, ...CLAUDE_HOOKS_DEST.split("/"), "hooks.mjs"), hooksText, created, createdState);
+    for (const f of RUNTIME_SHARED) await upsertManagedFile(join(target, ...CLAUDE_HOOKS_DEST.split("/"), f), await runtimeSrc(f), created, createdState);
+    await upsertManagedFile(join(target, ...CLAUDE_HOOKS_DEST.split("/"), "package.json"), RUNTIME_PACKAGE_JSON, created, createdState);
+    await mergeClaudeSettings(target, true);
+  } else if (existsSync(join(target, ".claude")) || existsSync(join(target, "CLAUDE.md"))) {
+    log("hint: Claude Code detected. Add --with-claude-hooks to block installs and compact noisy Bash output.");
   }
   if (options.ignore) {
     const NEVER_IGNORE_RE = /(^|\/)(supabase\/migrations|supabase\/functions|src\/types|src\/integrations\/supabase\/types\.ts|prisma|drizzle)(\/|$)/i;
@@ -1405,6 +1440,42 @@ async function uninstallCreatedFile(rel, state) {
   }
   log(`preserved unmanaged/legacy file: ${rel}`);
 }
+/**
+ * Adds (add=true) or removes (add=false) this tool's Bash PreToolUse/PostToolUse hooks in
+ * .claude/settings.json, leaving every other setting and hook untouched.
+ */
+async function mergeClaudeSettings(dir, add) {
+  const path = join(dir, ".claude", "settings.json");
+  let cfg = {};
+  if (existsSync(path)) {
+    try {
+      cfg = JSON.parse(await readFile(path, "utf8"));
+    } catch {
+      log("skipped .claude/settings.json: not valid JSON; add the hooks by hand (see plugins/claude-code/settings.example.json)");
+      return;
+    }
+  } else if (!add) return;
+  const before = JSON.stringify(cfg);
+  cfg.hooks = cfg.hooks && typeof cfg.hooks === "object" ? cfg.hooks : {};
+  for (const event of ["PreToolUse", "PostToolUse"]) {
+    const list = Array.isArray(cfg.hooks[event]) ? cfg.hooks[event] : [];
+    // Drop our previous entries first, so re-running stays idempotent.
+    const cleaned = list
+      .map((m) => ({ ...m, hooks: (m.hooks || []).filter((h) => !String(h.command || "").includes(CLAUDE_HOOK_MARK)) }))
+      .filter((m) => m.hooks.length);
+    if (add) cleaned.push({ matcher: "Bash", hooks: [{ type: "command", command: CLAUDE_HOOK_COMMAND, timeout: 10 }] });
+    if (cleaned.length) cfg.hooks[event] = cleaned;
+    else delete cfg.hooks[event];
+  }
+  if (!Object.keys(cfg.hooks).length) delete cfg.hooks;
+  if (JSON.stringify(cfg) === before) return;
+  if (!dryRun) {
+    await mkdir(join(dir, ".claude"), { recursive: true });
+    await writeFile(path, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  }
+  log(`${add ? "Added" : "Removed"} ai-coding-token-optimizer hooks in .claude/settings.json`);
+}
+
 async function uninstall() {
   await assertTargetDirectory(target);
   const manifestPath = join(target, ".ai-coding-token-optimizer.json");
@@ -1425,6 +1496,7 @@ async function uninstall() {
   for (const rel of m.managed || []) {
     await uninstallCreatedFile(rel, m.createdState?.[rel]);
   }
+  if (m.options?.claudeHooks) await mergeClaudeSettings(target, false);
   for (const rel of m.modifiedEntries || (m.modifiedEntry ? [m.modifiedEntry] : [])) {
     if (!safeManifestPath(rel)) {
       log(`skipped unsafe entry path: ${rel}`);
@@ -1447,7 +1519,7 @@ async function uninstall() {
     }
   }
   // Agent-owned folders are never removed, even when empty (Kilo/OpenCode keep config and state there).
-  for (const keep of [".kilo", ".kilocode", ".opencode"]) emptyCandidates.delete(keep);
+  for (const keep of [".kilo", ".kilocode", ".opencode", ".claude"]) emptyCandidates.delete(keep);
   for (const rel of [...emptyCandidates].sort((x, y) => y.split("/").length - x.split("/").length)) {
     try {
       await rmdir(join(target, rel));
@@ -1801,7 +1873,7 @@ async function main() {
   else {
     console.log(`AI Coding Token Optimizer ${VERSION}
 Usage:
-  npx ai-coding-token-optimizer init [path] [--dry-run] [--with-rules] [--with-speed] [--with-kilo-plugin] [--with-ignore]
+  npx ai-coding-token-optimizer init [path] [--dry-run] [--with-rules] [--with-speed] [--with-kilo-plugin] [--with-opencode-plugin] [--with-claude-hooks] [--with-ignore]
   npx ai-coding-token-optimizer profile [path]
   npx ai-coding-token-optimizer doctor [path]
   npx ai-coding-token-optimizer measure [path] [--json]
