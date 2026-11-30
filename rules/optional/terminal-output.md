@@ -6,7 +6,9 @@ Every line of command output stays in the conversation and is re-sent on every l
 
 Before running:
 - Prefer the narrowest command: one test file, one package, the changed files only.
-- Filter long output (`| Select-String error` on PowerShell, `| grep -E "error|warn"` or `| tail -50` on bash).
+- Ask the tool for one-line-per-error output, so each line already carries `file:line`: `npx tsc --noEmit --pretty false`, `pytest -q --tb=short <file>`. Lint only the changed files (`npx eslint <changed files>`; ESLint 9 has no `unix`/`compact` formatter) and test one file (`node --test <one test file>`).
+- Then trim with the tail (`| Select-Object -Last 60` on PowerShell, `| tail -60` on bash). Do not keep only lines matching "error": grouped formats (default ESLint, Jest/Vitest diffs, Python tracebacks) put the file path, test name or cause on other lines.
+- On a failure, go straight to the `file:line` it names and read about 40 lines around it; do not scan the file.
 - Do not run package installs, full builds or dev servers unless the user asked.
 
 When reading output, retain:

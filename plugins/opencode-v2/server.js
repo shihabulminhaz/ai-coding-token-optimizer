@@ -14,7 +14,8 @@
 // It never changes files. Per project, override with empty flag files in .opencode/ (or .kilo/):
 //   allow-install, block-build, no-compact, no-read-guard.
 // Optional activity log (numbers only, no output text): options.logFile = "<absolute path>.jsonl".
-import { appendFile, mkdir, stat } from "node:fs/promises";
+import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { LOCK_FILE, blockedReason, commandDir, compact, ensureNodeModules, psFix, settings, toolMatcher } from "./core.js";
@@ -171,7 +172,11 @@ export function createPlugin() {
           const abs = isAbsolute(filePath) ? filePath : resolve(root, filePath);
           let mtimeMs;
           try {
-            mtimeMs = (await stat(abs)).mtimeMs;
+            // File identity = mtime + size + content hash: an edit that keeps the timestamp and size
+            // (tools restoring mtimes) must never be answered with "unchanged".
+            const st = await stat(abs);
+            const hash = st.size <= 4 * 1024 * 1024 ? createHash("sha1").update(await readFile(abs)).digest("hex") : "big";
+            mtimeMs = `${st.mtimeMs}:${st.size}:${hash}`;
           } catch {
             return;
           }
