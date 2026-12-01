@@ -15,16 +15,32 @@ const INSTALL_RULES = [
   { re: /\b(winget|choco|scoop|brew|apt|apt-get|dnf|yum|pacman)(\.exe)?\s+(install|upgrade|add|-S)\b|\b(Install-Module|Install-Package|Install-Script|Update-Module)\b/i, why: "system package install" }
 ];
 const DEV_RULES = [
-  { re: /\b(npm|pnpm|yarn|bun)(\.cmd|\.exe)?\s+(run\s+)?(dev|start|serve|preview|watch)\b/i, why: "dev server (never exits)" },
   { re: /\b(next|vite|nuxt|astro|remix)\s+(dev|start|preview)\b/i, why: "dev server (never exits)" }
 ];
 const BUILD_RULES = [
-  { re: /\b(npm|pnpm|yarn|bun)(\.cmd|\.exe)?\s+(run\s+)?build\b/i, why: "full build" },
   { re: /\b(next|vite|nuxt|astro|remix|ng|turbo)\s+build\b/i, why: "full build" }
 ];
+const DEV_SCRIPTS = /^(dev|start|serve|preview|watch)(:[\w-]+)?$/i;
+const BUILD_SCRIPT = /^build(:[\w-]+)?$/i;
 // Segments that only print or record text (a commit message may mention "npm install").
-const TEXT_ONLY = /^\s*(git|gh|echo|printf|Write-Host|Write-Output|Write-Verbose|#|rem\b)/i;
-const NPX = /(?:^|[\s;&|(])(npx|npm\s+exec|npm\s+x)(?:\.cmd|\.exe)?\s+([^;&|]*)/gi;
+const TEXT_ONLY = /^\s*(?:(?:git|gh|echo|printf|Write-Host|Write-Output|Write-Verbose|rem)(?:\.exe|\.cmd)?(?:\s|$)|#)/i;
+
+// Only deliberate policy denials may escape a hook; host/API failures must not break tool calls.
+export class PolicyError extends Error {}
+export function failOpen(fn, fallback) {
+  const failed = (error) => {
+    if (error instanceof PolicyError) throw error;
+    return fallback;
+  };
+  return (...args) => {
+    try {
+      const result = fn(...args);
+      return result && typeof result.then === "function" ? result.catch(failed) : result;
+    } catch (error) {
+      return failed(error);
+    }
+  };
+}
 
 export const DEFAULTS = Object.freeze({
   maxLines: 80, // shell output longer than this is compacted
@@ -104,84 +120,208 @@ function hasLocalBin(name, cwd) {
 }
 
 // npx/npm exec runs a local bin when the project has it, and downloads the package otherwise.
-export function npxDownloads(segment, cwd) {
-  for (const m of segment.matchAll(NPX)) {
-    const words = m[2].trim().split(/\s+/).filter(Boolean);
-    let name = null;
-    for (let i = 0; i < words.length; i++) {
-      const w = words[i];
-      if (/^(--yes|-y|-p|--package(=.*)?)$/.test(w)) return true; // explicit download
-      if (/^(--no-install|--no|--offline)$/.test(w)) return false;
-      if (w.startsWith("-")) continue;
-      name = w;
-      break;
+export function npxDownloads(segment, cwd, unmask) {
+  if (!unmask) {
+    const quotes = maskQuotes(segment);
+    segment = quotes.masked;
+    unmask = quotes.unmask;
+  }
+  const words = commandWords(segment, unmask);
+  let at = 1;
+  if (/^npm(?:\.cmd|\.exe)?$/i.test(words[0] || "")) {
+    while (at < words.length && words[at].startsWith("-")) {
+      if (PM_ARG_FLAGS.test(words[at])) at++;
+      at++;
     }
-    if (!name) continue;
-    if (/^@?[^@\s]+@/.test(name)) return true; // pkg@version is always fetched
-    const bin = name.startsWith("@") ? name.split("/")[1] || name : name;
-    if (!hasLocalBin(bin, cwd)) return true;
+    if (!/^(exec|x)$/i.test(words[at] || "")) return false;
+    at++;
+  } else if (!/^npx(?:\.cmd|\.exe)?$/i.test(words[0] || "")) return false;
+  for (let i = at; i < words.length; i++) {
+    const w = words[i];
+    if (/^(--yes|-y|-p(?:=.*)?|--package(?:=.*)?)$/.test(w)) return true;
+    if (/^(--no-install|--no|--offline)$/.test(w)) return false;
+    if (PM_ARG_FLAGS.test(w) || /^(--call|-c)$/.test(w)) {
+      i++;
+      continue;
+    }
+    if (w.startsWith("-")) continue;
+    if (/^@?[^@\s]+@/.test(w)) return true; // pkg@version is always fetched
+    const bin = w.startsWith("@") ? w.split("/")[1] || w : w;
+    return !hasLocalBin(bin, cwd);
   }
   return false;
 }
 
+function quoteEnd(text, start) {
+  const quote = text[start];
+  for (let i = start + 1; i < text.length; i++) {
+    if (quote === '"' && /[`\\]/.test(text[i])) { i++; continue; }
+    if (quote === '"' && text.startsWith("$(", i)) { i = substitutionEnd(text, i) - 1; continue; }
+    if (text[i] === quote) {
+      if (quote === "'" && text[i + 1] === "'") { i++; continue; }
+      return i + 1;
+    }
+  }
+  return text.length;
+}
+
+function substitutionEnd(text, start) {
+  let depth = 1;
+  for (let i = start + 2; i < text.length; i++) {
+    if (text[i] === "'" || text[i] === '"') { i = quoteEnd(text, i) - 1; continue; }
+    if (/[`\\]/.test(text[i])) { i++; continue; }
+    if (text[i] === "(") depth++;
+    if (text[i] === ")" && --depth === 0) return i + 1;
+  }
+  return text.length;
+}
+
+function expansions(text) {
+  const out = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") { i++; continue; }
+    if (text.startsWith("$(", i)) {
+      const end = substitutionEnd(text, i);
+      out.push(text.slice(i + 2, end - (text[end - 1] === ")" ? 1 : 0)));
+      i = end - 1;
+    } else if (text[i] === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i) { out.push(text.slice(i + 1, end)); i = end; }
+      else i++; // PowerShell escape, not a paired bash substitution
+    }
+  }
+  return out;
+}
+
 // Replace quoted text and here-strings with placeholders so text the command only prints, searches
 // for or passes to another program (`Select-String -Pattern "npm ci"`, `node -e "..."`) is not
-// treated as a command. `unmask` restores a placeholder (used for `cd "path"`).
+// treated as a command. Substitutions stay together too; their executable contents are judged separately.
 export function maskQuotes(command) {
+  const text = String(command);
   const saved = [];
   const keep = (m) => `"__Q${saved.push(m) - 1}__"`;
-  const masked = String(command)
-    .replace(/@'[\s\S]*?'@|@"[\s\S]*?"@/g, keep)
-    // A double-quoted string with $( ... ) runs that command in PowerShell, so it stays visible.
-    .replace(/"(?:[^"`\\]|[`\\].)*"|'[^']*'/g, (m) => (m.startsWith('"') && m.includes("$(") ? m : keep(m)));
-  const unmask = (t) => t.replace(/"__Q(\d+)__"/g, (_, i) => saved[Number(i)]).replace(/^["']|["']$/g, "");
+  let masked = "";
+  for (let i = 0; i < text.length;) {
+    let end = i;
+    if (text[i] === "@" && /['"]/.test(text[i + 1] || "") && /^\r?\n/.test(text.slice(i + 2))) {
+      const close = text.indexOf(`\n${text[i + 1]}@`, i + 2);
+      end = close < 0 ? text.length : close + 3;
+    } else if (text[i] === "'" || text[i] === '"') end = quoteEnd(text, i);
+    else if (text.startsWith("$(", i)) end = substitutionEnd(text, i);
+    else if (text[i] === "`") {
+      const close = text.indexOf("`", i + 1);
+      if (close > i) end = close + 1;
+    }
+    if (end > i) { masked += keep(text.slice(i, end)); i = end; }
+    else masked += text[i++];
+  }
   const restore = (t) => t.replace(/"__Q(\d+)__"/g, (_, i) => saved[Number(i)]);
-  return { masked, unmask, restore };
+  const unmask = (t) => restore(t).replace(/^["']|["']$/g, "");
+  const executable = (t) => [...t.matchAll(/"__Q(\d+)__"/g)].flatMap((m) => {
+    const value = saved[Number(m[1])];
+    if (value.startsWith("$(") || value.startsWith("`")) return expansions(value);
+    if (value.startsWith('"') || value.startsWith('@"')) return expansions(value);
+    return [];
+  });
+  return { masked, unmask, restore, executable };
 }
 
 // Commands that run inside another command: `bash -c "..."`, `powershell -Command "..."`, `$( ... )`.
-const NESTED_SHELL = /\b(?:bash|sh|zsh|wsl|powershell|pwsh|cmd)(?:\.exe)?\b[^|;&]*?\s(?:-c|-Command|\/c|--)\s+(?:"((?:[^"`\\]|[`\\].)*)"|'([^']*)')/gi;
 export function nestedCommands(command) {
-  const out = [];
-  for (const m of String(command).matchAll(NESTED_SHELL)) out.push(m[1] ?? m[2]);
-  for (const m of String(command).matchAll(/\$\(([^()]*)\)/g)) out.push(m[1]);
-  return out.filter((c) => c && c !== command);
+  const text = String(command);
+  const { masked, unmask, restore, executable } = maskQuotes(text);
+  const out = executable(masked);
+  const tokens = commandWords(unwrap(masked));
+  const words = tokens.map(unmask);
+  if (/^(bash|sh|zsh|wsl|powershell|pwsh|cmd)(?:\.exe)?$/i.test(words[0] || "")) {
+    const at = words.findIndex((w, i) => i > 0 && /^(?:-\w*c|-Command|\/c|--)$/i.test(w));
+    if (at > 0) {
+      // Unix -c consumes one script; later arguments are $0, $1, ... rather than commands.
+      const unixScript = /^(bash|sh|zsh)(?:\.exe)?$/i.test(words[0]) && /^-\w*c$/i.test(words[at]);
+      out.push(unixScript ? words[at + 1] : [words[at + 1], ...tokens.slice(at + 2).map(restore)].join(" "));
+    }
+  }
+  return out.map((c) => (c || "").trim()).filter((c) => c && c !== text.trim());
 }
 
 // `npm --prefix web install`, `pnpm -C web add x`, `npm "install"`: skip flags, read the subcommand.
 const PM = /^(npm|pnpm|yarn|bun|cnpm)(\.cmd|\.exe)?$/i;
-const PM_ARG_FLAGS = /^(--prefix|-C|--cwd|--dir|--filter|-F|-w|--workspace)$/;
+// Flags of the package manager whose next word is a directory (the commands then run there).
+const PM_DIR_FLAGS = /^(--prefix|--cwd|--dir|-C)$/;
+const PM_ARG_FLAGS = /^(--prefix|-C|--cwd|--dir|--filter|-F|-w|--workspace|--cache|--registry|--store-dir|--modules-folder)$/;
 const PM_INSTALL = /^(install|i|ci|add|update|upgrade|up)$/i;
-function pmInstalls(seg, unmask = (t) => t) {
-  const words = seg.replace(/^&\s*/, "").split(/\s+/).filter(Boolean);
-  if (!PM.test(words[0] || "")) return false;
+// Split before restoring quotes: a quoted directory or executable is exactly one argument.
+function commandWords(seg, unmask = (t) => t) {
+  return seg.replace(/[()]/g, " ").replace(/^&\s*/, "").split(/\s+/).filter(Boolean).map(unmask);
+}
+// Returns "install", "download", or null. `(install)` and `(run) (dev)` are the quoted forms after unmasking.
+function pmIntent(seg, unmask = (t) => t) {
+  const words = commandWords(seg, unmask);
+  if (!PM.test(words[0] || "")) return null;
   for (let i = 1; i < words.length; i++) {
-    const w = unmask(words[i]);
+    const w = words[i];
     if (PM_ARG_FLAGS.test(w)) {
       i++;
       continue;
     }
     if (w.startsWith("-")) continue;
-    return PM_INSTALL.test(w);
+    if (PM_INSTALL.test(w)) return "install";
+    if (/^run$|^run-script$|^exec$/i.test(w)) continue; // `npm run <script>`: read the next word
+    if (/^dlx$|^create$/i.test(w)) return "download";
+    if (/^[a-z][\w.:-]*$/i.test(w)) return "script:" + w; // `pnpm dev`, `yarn serve`
+    return null;
   }
-  return false;
+  return null;
 }
 
 const CD = /^(?:cd|chdir|pushd|Set-Location|sl)(?:\s+-Path)?\s+(\S.*?)\s*$/i;
+const WRAPPERS = /^(?:sudo|command|time|env|nohup|exec|&)\s+/i;
+
+// The directory a package-manager segment actually runs in (`npm --prefix web run dev` runs in web).
+// Falls back to the current directory (a relative path is resolved against it).
+function pmDir(seg, dir, unmask) {
+  const words = commandWords(seg, unmask);
+  let found = null;
+  if (PM.test(words[0] || "") || /^npx(?:\.cmd|\.exe)?$/i.test(words[0] || "")) {
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (PM_DIR_FLAGS.test(w)) {
+        found = words[i + 1] || null;
+        break;
+      }
+      if (/^(--prefix|--cwd|--dir)=/.test(w)) { found = w.slice(w.indexOf("=") + 1); break; }
+      if (PM_ARG_FLAGS.test(w)) { i++; continue; }
+      if (w.startsWith("-")) continue;
+      break;
+    }
+  }
+  const base = dir ? resolve(dir) : null;
+  return found && base ? resolve(base, found) : base;
+}
+
+
+// Strips harmless wrappers (`sudo npm ci`, `& npm ci`) so the first real word decides the rules.
+function unwrap(seg) {
+  let s = seg.trim();
+  for (let i = 0; i < 4; i++) {
+    if (WRAPPERS.test(s)) s = s.replace(WRAPPERS, "");
+    else break;
+  }
+  return s;
+}
 
 // Visits each command segment with the directory it runs in (following `cd sub`, `Set-Location sub`,
 // `pushd sub`), so `cd web && npx next lint` finds web/node_modules.
 function walk(command, cwd, visit) {
-  const { masked, unmask } = maskQuotes(command);
+  const { masked, unmask, restore } = maskQuotes(command);
   let dir = cwd;
   for (const seg of segments(masked)) {
+    const r = visit?.(seg, dir, unmask, restore);
+    if (r) return r;
     const cd = seg.match(CD);
     if (cd) {
       if (dir) dir = resolve(dir, unmask(cd[1]));
-      continue;
     }
-    const r = visit?.(seg, dir, unmask);
-    if (r) return r;
   }
   return { dir };
 }
@@ -193,23 +333,70 @@ export function commandDir(command, cwd) {
 
 export function blockedReason(command, { cwd, blockInstall = true, blockDevServer = true, blockBuild = false } = {}) {
   if (typeof command !== "string" || !command.trim()) return null;
-  const opts = { cwd, blockInstall, blockDevServer, blockBuild };
-  for (const inner of nestedCommands(command)) {
-    const why = blockedReason(inner, opts);
-    if (why) return why;
-  }
-  const found = walk(command, cwd, (seg, dir, unmask) => {
-    if (TEXT_ONLY.test(seg)) return null;
+  const found = walk(command, cwd, (raw, dir, unmask, restore) => {
+    // Nested scripts/substitutions run in this segment's cwd, not the command's initial directory.
+    for (const inner of nestedCommands(restore(raw))) {
+      const why = blockedReason(inner, { cwd: dir, blockInstall, blockDevServer, blockBuild });
+      if (why) return { why };
+    }
+    const seg = unwrap(raw);
+    if (TEXT_ONLY.test(seg) || CD.test(seg)) return null;
+    const intent = pmIntent(seg, unmask);
+    if (intent === "install" && blockInstall) return { why: "package install" };
+    if (intent === "download" && blockInstall) return { why: "package download" };
+    if ((intent === "script:dev" || DEV_SCRIPTS.test(intent?.slice(7) ?? "")) && blockDevServer) return { why: "dev server (never exits)" };
+    if ((intent === "script:build" || BUILD_SCRIPT.test(intent?.slice(7) ?? "")) && blockBuild) return { why: "full build" };
     if (blockInstall) {
-      if (pmInstalls(seg, unmask)) return { why: "package install" };
       for (const r of INSTALL_RULES) if (r.re.test(seg)) return { why: r.why };
-      if (npxDownloads(seg, dir)) return { why: "package download (npx package not installed locally)" };
+      if (npxDownloads(seg, pmDir(seg, dir, unmask), unmask)) return { why: "package download (npx package not installed locally)" };
     }
     if (blockDevServer) for (const r of DEV_RULES) if (r.re.test(seg)) return { why: r.why };
     if (blockBuild) for (const r of BUILD_RULES) if (r.re.test(seg)) return { why: r.why };
     return null;
   });
   return found.why ?? null;
+}
+
+// Both hosts use 1-based offsets; omitted/zero offsets begin at line 1. Keep ranges half-open.
+export function readRange(args, defaultLimit = 2000) {
+  const start = Number.isFinite(args?.offset) ? Math.max(1, args.offset) : 1;
+  const limit = Number.isFinite(args?.limit) && args.limit > 0 ? args.limit : defaultLimit;
+  return { start, end: start + limit };
+}
+
+// Only standalone host notices, never source lines that happen to mention "truncated".
+const READ_TRUNCATION_NOTICE = /^[ \t]*(?:\[Output truncated\. Continue reading with offset: (\d+)\]|\(Output truncated(?: at \d+ bytes\. Use 'offset' parameter to read beyond line |\. Read beyond line )(\d+)\))[ \t]*\r?$/im;
+
+// Unpaged reads retain the host's complete-range contract. Paged reads need a continuation backed
+// by delivered lines relative to the offset, never by character count or an absolute line number.
+export function deliveredReadRange(text, pending, ...metadata) {
+  const metas = metadata.filter((m) => m && typeof m === "object");
+  const points = metas.map((m) => m.next).filter(Number.isFinite);
+  const notice = typeof text === "string" ? text.match(READ_TRUNCATION_NOTICE) : null;
+  const paged = points.length > 0 || metas.some((m) => m.truncated === true) || Boolean(notice);
+  if (typeof text !== "string" || !/\S/.test(text)) return { paged, end: null };
+  if (!paged) return { paged, end: pending.end };
+  if (notice) points.push(Number(notice[1] ?? notice[2]));
+  const next = points.length ? Math.min(...points) : NaN;
+  if (!Number.isFinite(next) || next <= pending.start) return { paged, end: null };
+  const end = Math.min(pending.end, next);
+  const body = (notice ? text.slice(0, notice.index) : text).trimEnd();
+  const lines = body ? body.split(/\r?\n/).length : 0;
+  return { paged, end: lines >= end - pending.start ? end : null };
+}
+
+// Union only live, same-content deliveries. Keep their original ages in storage: joining a fresh
+// adjacent range must not revive expired coverage. Sorting a copy also handles out-of-order reads.
+export function readRangeCovered(ranges, { start, end, mtimeMs }, { calls, now, withinCalls, withinMs }) {
+  const live = ranges.filter((r) => r.mtimeMs === mtimeMs && calls - r.call <= withinCalls && now - r.at <= withinMs);
+  live.sort((a, b) => a.start - b.start);
+  let covered = start;
+  for (const range of live) {
+    if (range.start > covered) return false;
+    covered = Math.max(covered, range.end);
+    if (covered >= end) return true;
+  }
+  return false;
 }
 
 // Fingerprint of the working tree for "nothing changed since the last failing run": HEAD + the

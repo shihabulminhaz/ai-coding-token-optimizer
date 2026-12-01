@@ -15,9 +15,23 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { blockedReason, compact, settings } from "../opencode-v2/core.js";
 
 const BASH = /^Bash$/;
+
+// The shared core is loaded lazily: when it is missing or broken, the module still imports and
+// `handle` returns null (the hooks fail open) instead of taking the whole session's hooks down.
+let corePromise = null;
+function loadCore() {
+  corePromise ??= import("../opencode-v2/core.js").catch(() => null);
+  return corePromise;
+}
+// Synchronous access for `handle`: a static import would throw at load time when core is broken.
+let core = null;
+try {
+  core = await loadCore();
+} catch {
+  core = null;
+}
 
 // Per-project switches, same idea as the Kilo/OpenCode plugin's .kilo/* files.
 function flags(cwd) {
@@ -26,6 +40,16 @@ function flags(cwd) {
 }
 
 export function handle(input, options = {}) {
+  try {
+    return handleInner(input, options);
+  } catch {
+    return null; // fail open: never break the host's permission flow
+  }
+}
+
+function handleInner(input, options) {
+  if (!core || typeof core.blockedReason !== "function") return null;
+  const { blockedReason, compact, settings } = core;
   if (!input || typeof input !== "object") return null;
   const event = input.hook_event_name;
   if (!BASH.test(String(input.tool_name || ""))) return null;
@@ -72,6 +96,9 @@ async function readStdin() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // Any failure -> no output, exit 0: the hook must never block the host.
+  process.on("uncaughtException", () => process.exit(0));
+  process.on("unhandledRejection", () => process.exit(0));
   readStdin()
     .then((raw) => {
       const out = handle(JSON.parse(raw));

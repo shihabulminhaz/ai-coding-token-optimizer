@@ -18,7 +18,7 @@ import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { LOCK_FILE, blockedReason, commandDir, compact, ensureNodeModules, outputFingerprint, psFix, settings, toolMatcher, workspaceFingerprint } from "./core.js";
+import { LOCK_FILE, PolicyError, blockedReason, commandDir, compact, deliveredReadRange, ensureNodeModules, failOpen, outputFingerprint, psFix, readRange, readRangeCovered, settings, toolMatcher, workspaceFingerprint } from "./core.js";
 
 const READ_TOOLS = new Set(["read"]);
 const SHELL_TOOLS = new Set(["shell", "bash"]);
@@ -59,7 +59,7 @@ function mapText(result, fn) {
 export function createPlugin() {
   return {
     id: "ai-coding-token-optimizer",
-    setup: async (ctx = {}) => {
+    setup: failOpen(async (ctx = {}) => {
       const cfg = settings(ctx.options);
       const root = ctx.location?.directory || process.cwd();
       const flag = (name) => existsSync(join(root, ".opencode", name)) || existsSync(join(root, ".kilo", name));
@@ -73,18 +73,18 @@ export function createPlugin() {
       };
       const drop = toolMatcher(ctx.options?.dropTools);
       if (drop && typeof ctx.tool?.transform === "function") {
-        await ctx.tool.transform((editor) => {
+        await ctx.tool.transform(failOpen((editor) => {
           for (const t of editor.list()) if (drop(t.id) && !SHELL_TOOLS.has(t.id) && !NEVER_COMPACT.has(t.id)) editor.remove(t.id);
-        });
+        }));
       }
       if (cfg.fixPowerShell && typeof ctx.shell?.hook === "function") {
-        await ctx.shell.hook("create.before", async (e) => {
+        await ctx.shell.hook("create.before", failOpen(async (e) => {
           if (!/(powershell|pwsh)(\.exe)?$/i.test(String(e.shell || ""))) return;
           const fixed = psFix(e.command);
           if (fixed === e.command) return;
           e.command = fixed;
           await record({ kind: "ps-fixed" });
-        });
+        }));
       }
       const sessions = new Map();
       const pending = new Map();
@@ -108,7 +108,7 @@ export function createPlugin() {
         return sessions.get(key);
       };
 
-      await ctx.tool.hook("execute.before", async (e) => {
+      await ctx.tool.hook("execute.before", failOpen(async (e) => {
         const s = state(e.sessionID);
         s.calls++;
         const input = e.input && typeof e.input === "object" ? e.input : null;
@@ -132,20 +132,20 @@ export function createPlugin() {
           if (!why) return;
           await record({ kind: "blocked", why, session: e.sessionID, agent: e.agent });
           if (deps === "linked" || deps === "present") {
-            throw new Error(
+            throw new PolicyError(
               `Blocked by ai-coding-token-optimizer (${why}). node_modules is ready in this folder` +
                 (deps === "linked" ? " (linked from the main checkout, identical lockfile)" : "") +
                 ". Do not install anything: skip this step and run your check directly (for example `npx tsc --noEmit`)."
             );
           }
           if (deps === "lock-differs" || deps === "no-source") {
-            throw new Error(
+            throw new PolicyError(
               `Blocked by ai-coding-token-optimizer (${why}). node_modules is missing here and cannot be borrowed (` +
                 (deps === "lock-differs" ? "this branch's lockfile differs from main" : "no main checkout with node_modules") +
                 "). Do not retry installs or npx: finish the code change, skip local typecheck/tests, and say in your report that dependencies must be installed by the owner (CI will still check the PR)."
             );
           }
-          throw new Error(
+          throw new PolicyError(
             `Blocked by ai-coding-token-optimizer (${why}). Dependencies are already installed; do not install or download packages. ` +
               "Use what the project already has (for example `npx tsc --noEmit` or `npx eslint <changed files>`). " +
               "If the task truly needs a new package, stop and ask the user."
@@ -157,7 +157,7 @@ export function createPlugin() {
           if (typeof filePath !== "string") return;
           if (LOCK_FILE.test(filePath) && !Number.isFinite(input.limit)) {
             await record({ kind: "lockfile-read-blocked", session: e.sessionID });
-            throw new Error(
+            throw new PolicyError(
               "Blocked by ai-coding-token-optimizer: lock files are huge and rarely useful whole. Search them for the package name instead, or read a small line range."
             );
           }
@@ -175,25 +175,24 @@ export function createPlugin() {
             // File identity = mtime + size + content hash: an edit that keeps the timestamp and size
             // (tools restoring mtimes) must never be answered with "unchanged".
             const st = await stat(abs);
-            const hash = st.size <= 4 * 1024 * 1024 ? createHash("sha1").update(await readFile(abs)).digest("hex") : "big";
+            if (st.size > 4 * 1024 * 1024) return; // No safe identity without hashing: do not dedupe.
+            const hash = createHash("sha1").update(await readFile(abs)).digest("hex");
             mtimeMs = `${st.mtimeMs}:${st.size}:${hash}`;
           } catch {
             return;
           }
-          const start = Number.isFinite(args.offset) ? args.offset : 0;
-          const end = start + (Number.isFinite(args.limit) && args.limit > 0 ? args.limit : 2000);
+          const { start, end } = readRange(args);
           const key = `${abs}|${start}|${end}`;
-          const now = Date.now();
-          const earlier = (s.reads.get(abs) || []).find(
-            (r) => r.mtimeMs === mtimeMs && r.start <= start && r.end >= end && s.calls - r.call <= cfg.dedupeWithinCalls && now - r.at <= cfg.dedupeWithinMs
-          );
+          const earlier = readRangeCovered(s.reads.get(abs) || [], { start, end, mtimeMs }, {
+            calls: s.calls, now: Date.now(), withinCalls: cfg.dedupeWithinCalls, withinMs: cfg.dedupeWithinMs
+          });
           const asked = s.noted === key;
           s.noted = null;
-          pending.set(e.id, { abs, start, end, mtimeMs, key, duplicate: Boolean(earlier) && !asked });
+          pending.set(e.id, { abs, start, end, mtimeMs, key, state: s, duplicate: earlier && !asked });
         }
-      });
+      }));
 
-      await ctx.tool.hook("execute.after", async (e) => {
+      await ctx.tool.hook("execute.after", failOpen(async (e) => {
         if (e.status !== "completed" || !e.result) {
           pending.delete(e.id);
           return;
@@ -202,28 +201,31 @@ export function createPlugin() {
           const p = pending.get(e.id);
           pending.delete(e.id);
           if (!p) return;
-          const s = state(e.sessionID);
-          const before = textOf(e.result).length;
-          if (p.duplicate && before > cfg.minDedupeChars) {
+          // Includes before-hooks whose asynchronous fingerprinting crossed a reset.
+          const s = p.state;
+          if (sessions.get(e.sessionID || "default") !== s) return;
+          const text = textOf(e.result);
+          const before = text.length;
+          // A bounded page may be complete for this request; partial/unknown pages cannot be notes.
+          const { end } = deliveredReadRange(text, p, e.result.output, e.result.metadata);
+          if (end === null) return;
+          if (p.duplicate && before > cfg.minDedupeChars && end === p.end) {
             const note =
               `[ai-coding-token-optimizer] This range of the file is unchanged since you read it a few steps ago; that text is already in your context, so it was not sent again. ` +
               "If you no longer have it (for example after a summary), read the same range again and the full text will be returned.";
             e.result.content = [{ type: "text", text: note }];
-            if (e.result.output && typeof e.result.output === "object" && typeof e.result.output.content === "string") {
-              e.result.output = { ...e.result.output, content: note };
+            if (e.result.output && typeof e.result.output === "object") {
+              // Both the structured and the visible text must show the note (some hosts render `output.output`).
+              const next = { ...e.result.output };
+              if (typeof next.content === "string") next.content = note;
+              if (typeof next.output === "string") next.output = note;
+              e.result.output = next;
             }
             s.noted = p.key;
             await record({ kind: "read-deduped", session: e.sessionID, beforeChars: before, afterChars: note.length });
             return;
           }
-          // Remember only what was really delivered: the host may cut a read short (output.next says
-          // where it stopped). Unknown truncation = remember nothing, so a later read is never hidden.
-          const out = e.result.output && typeof e.result.output === "object" ? e.result.output : {};
-          let end = p.end;
-          if (Number.isFinite(out.next) && out.next > p.start) end = Math.min(end, out.next);
-          else if (out.truncated === true || e.result.metadata?.truncated === true) {
-            if (!Number.isFinite(out.next)) return;
-          }
+          // Only a continuation backed by delivered lines can claim a paged range.
           const list = s.reads.get(p.abs) || [];
           list.push({ start: p.start, end, mtimeMs: p.mtimeMs, call: s.calls, at: Date.now() });
           s.reads.set(p.abs, list.slice(-8));
@@ -263,8 +265,8 @@ export function createPlugin() {
         if (mapText(e.result, (t) => compact(t, opts))) {
           await record({ kind: "compacted", tool: e.tool, session: e.sessionID, beforeChars: before, afterChars: textOf(e.result).length });
         }
-      });
-    }
+      }));
+    })
   };
 }
 

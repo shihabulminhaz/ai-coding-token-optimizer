@@ -1,6 +1,14 @@
-# AI Coding Token Optimizer v2.6
+# AI Coding Token Optimizer v2.6.1
 
 Reusable guidance for reducing coding-agent context waste while preserving correctness.
+
+## What changed in v2.6.1
+- Adds native host entry pointers: `AGENTS.md` remains canonical, while missing `CLAUDE.md` and `GEMINI.md` files receive one-line imports for Claude Code and Gemini CLI.
+- Preserves pre-existing entry files, imports, settings, and user edits across reruns and uninstall; only installer-owned blocks, files, and import lines are removed.
+- Kilo Code, OpenCode 2.x and Claude Code hooks get the fixes below; the Antigravity adapter from v2.6.0 is unchanged.
+- Fixes quoted commands, nested shells/substitutions, and package-manager directory flags without blocking local typecheck/lint/test commands; `allow-install` never lifts dev-server or opted-in build rules.
+- Read guards remember only delivered ranges (including paged reads at nonzero offsets), never replace a partial page with a duplicate note, and skip deduplication above 4 MiB.
+- Plugin setup/runtime errors fail open; intentional policy denials still block commands. Claude hooks also fail open if their shared core cannot load.
 
 ## What changed in v2.4 (from a measured test)
 A before/after test on a real 960-file Next.js + Supabase project showed:
@@ -58,7 +66,7 @@ From the root of any target repository:
 npx --yes github:shihabulminhaz/ai-coding-token-optimizer init .
 ```
 
-It profiles the repository first and installs only the minimum useful structure. It preserves an existing `AGENTS.md` or `CLAUDE.md` and adds a marked optimizer block instead of replacing it.
+It profiles the repository first and installs only the minimum useful structure. It preserves existing host files and adds a marked optimizer block instead of replacing user content. `AGENTS.md` is canonical when present (or when creating a new entry); missing `CLAUDE.md` and `GEMINI.md` files get native one-line imports, `@AGENTS.md` and `@./AGENTS.md`. Existing Claude/Gemini-only layouts keep their existing canonical entry.
 
 ### Safe preview
 
@@ -94,15 +102,15 @@ npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-kilo-plu
 ```
 
 Writes `.kilo/plugin/ai-coding-token-optimizer.js` (Kilo loads it at start; reload the VS Code window). For the shell tool only, it:
-- blocks package installs, full builds and dev servers with a message telling the agent to use a narrow check or ask the user;
+- blocks package installs and dev servers with a message telling the agent to use a narrow check or ask the user; full builds are allowed unless `.kilo/block-build` exists;
 - compacts long output (>80 lines): strips ANSI codes, collapses repeated lines, keeps the head, the tail and error/warning lines from the middle.
 
 For the read tool (read guard, v2.5):
 - widens very small line ranges to 250 lines, so a large file is not walked in many slices;
-- when an unchanged range is read again within the last 6 tool calls, returns a short note instead of the same text; reading the same range again right after the note returns the full text, so the agent never gets stuck. Older reads are always sent again, because the agent may already have pruned them from context; tracking resets on compaction;
+- when an unchanged range is read again within the last 12 tool calls, returns a short note instead of the same text; reading the same range again right after the note returns the full text, so the agent never gets stuck. Older reads are always sent again, because the agent may already have pruned them from context; tracking resets on compaction;
 - refuses whole-file reads of lock files (search them instead).
 
-It never changes files and never touches edit/search tools. Allow a blocked command for one task by creating `.kilo/allow-install`; turn compaction off with `.kilo/no-compact`; turn the read guard off with `.kilo/no-read-guard`. Activity is logged as numbers only (no paths or text) to `.kilo/token-optimizer-log.jsonl` and shown by `measure`.
+It never changes files and never touches edit/search tools. Allow installs/downloads for one task by creating `.kilo/allow-install` (dev-server and build rules still apply); turn compaction off with `.kilo/no-compact`; turn the read guard off with `.kilo/no-read-guard`. Activity is logged as numbers only (no paths or text) to `.kilo/token-optimizer-log.jsonl` and shown by `measure`.
 
 Measured on the same task and model (960-file Next.js project): v2.4 plugin + rules used 21% fewer tokens than the baseline and 33% fewer than v2.3; shell output fell from ~20K to ~3K tokens. One run per condition, so treat it as indicative.
 
@@ -133,7 +141,7 @@ Copies the hooks to `.claude/hooks/ai-coding-token-optimizer/` and adds Bash `Pr
 - **PostToolUse:** long `stdout`/`stderr` is compacted (head, tail, error lines from the middle, repeated lines collapsed) through `hookSpecificOutput.updatedToolOutput`, keeping the Bash result shape (`stdout`, `stderr`, `interrupted`, `isImage`). Failed calls (string results) and images are left alone. The command already ran; only what Claude sees is shorter.
 - No read guard, so nothing needs a `PostCompact` reset.
 
-To install by hand instead, merge the `hooks` block from [`plugins/claude-code/settings.example.json`](plugins/claude-code/settings.example.json) into a project's `.claude/settings.json` (or `.claude/settings.local.json`) and change the path to this checkout. Per project: `.claude/allow-install` lets blocked commands through for one task; `.claude/no-compact` turns trimming off. Any hook error fails open (no output, exit 0).
+To install by hand instead, merge the `hooks` block from [`plugins/claude-code/settings.example.json`](plugins/claude-code/settings.example.json) into a project's `.claude/settings.json` (or `.claude/settings.local.json`) and change the path to this checkout. Per project: `.claude/allow-install` allows installs/downloads for one task, not dev servers; `.claude/no-compact` turns trimming off. Any hook error fails open (no output, exit 0).
 
 ### Antigravity CLI (agy) hooks (opt-in)
 
@@ -170,6 +178,8 @@ Step-by-step before/after procedure, Kilo Code export commands, and a manual fal
 npx --yes github:shihabulminhaz/ai-coding-token-optimizer uninstall . --yes
 ```
 
-Uninstall removes only files created by the installer and, when an existing entry file was augmented, removes only the optimizer's marked block. It does not delete the user's entire `AGENTS.md` or `CLAUDE.md`.
+Uninstall removes only files created by the installer and, when an existing entry file was augmented, removes only the optimizer's marked block. It does not delete the user's entire `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`.
+
+Installer-created `CLAUDE.md`/`GEMINI.md` import stubs are removed while pristine. If a user edits a stub, uninstall removes only the original import line and preserves the rest. Pre-existing imports and settings remain user-owned.
 
 After publishing, the stable command is `npx ai-coding-token-optimizer init .`. npm exposes package executables through the package's `bin` field. 

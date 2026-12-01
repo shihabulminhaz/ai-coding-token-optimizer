@@ -47,7 +47,7 @@ const RUNTIME_PACKAGE_JSON = '{\n  "type": "module",\n  "private": true\n}\n';
 const CLAUDE_HOOK_COMMAND = 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/ai-coding-token-optimizer/hooks.mjs"';
 const CLAUDE_HOOK_MARK = "ai-coding-token-optimizer/hooks.mjs";
 
-const VERSION = "2.5.2";
+const VERSION = "2.6.1";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";
@@ -77,6 +77,7 @@ const EXCLUDED_PREFIXES = [
   "build/",
   ".turbo/",
   "coverage/",
+  ".claude/hooks/ai-coding-token-optimizer/",
 ];
 
 /* ---------- basic helpers (preserved from v2.1) ---------- */
@@ -185,9 +186,12 @@ async function profile(dir) {
   const files = await walk(dir);
   // Exclude optimizer-owned files so re-running doesn't inflate count (determinism)
   const ownedPrefixes = ["docs/map/", ".ai-coding-token-optimizer.json", ".kilocodeignore"];
+  let manifest = null;
+  try { manifest = await readManifest(join(dir, ".ai-coding-token-optimizer.json")); } catch {}
+  const own = await pristineOwnedFiles(dir, manifest);
   let filtered = files.filter((p) => {
     const rel = relative(dir, p).replaceAll(sep, "/");
-    if (ownedPrefixes.some((pre) => rel === pre || rel.startsWith(pre))) return false;
+    if (own.has(rel) || isExcludedPrefix(rel) || ownedPrefixes.some((pre) => rel === pre || rel.startsWith(pre))) return false;
     return true;
   });
   // Also exclude AGENTS.md if it is purely optimizer block (created by first run)
@@ -204,7 +208,7 @@ async function profile(dir) {
   }
   const n = filtered.length;
   const size = n <= 200 ? "small" : n <= 500 ? "medium" : "large";
-  const names = new Set(files.map((p) => relative(dir, p).replaceAll(sep, "/")));
+  const names = new Set(filtered.map((p) => relative(dir, p).replaceAll(sep, "/")));
   const roots = new Set(await listRootDirectories(dir));
   const has = (...paths) => paths.some((candidate) => names.has(candidate) || [...names].some((n) => n.startsWith(candidate + "/")));
   const workspaces = await packageWorkspaces(dir);
@@ -254,6 +258,46 @@ function removeMarkedBlock(current) {
   const after = current.slice(end + markerEnd.length).replace(/^\s*/, "");
   const next = [before, after].filter(Boolean).join("\n\n");
   return { changed: true, content: next ? next + "\n" : "" };
+}
+/** Native import line: Claude Code uses `@AGENTS.md`, Gemini CLI resolves `@./AGENTS.md`. */
+function importLineFor(rel, canonical) {
+  return `@${rel === "GEMINI.md" ? "./" : ""}${canonical}`;
+}
+function hasImportOf(text, canonical) {
+  return text.split(/\r?\n/).some((line) => line.trim() === `@${canonical}` || line.trim() === `@./${canonical}`);
+}
+/** Remove one exact line (and its line break) without touching the file's other bytes or line endings. */
+function removeExactLine(text, line) {
+  const escaped = line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(^|\\n)${escaped}(\\r?\\n|$)`);
+  const m = re.exec(text);
+  if (!m) return { changed: false, content: text };
+  return { changed: true, content: text.slice(0, m.index) + m[1] + text.slice(m.index + m[0].length) };
+}
+/**
+ * Paths this tool installed that still match what it wrote, plus a .claude/settings.json that holds
+ * nothing but our hooks. They are excluded from the profile and evidence, so re-runs are stable;
+ * once the user edits one it counts as project content again.
+ */
+async function pristineOwnedFiles(dir, manifest) {
+  const own = new Set();
+  for (const rel of manifest?.managed || []) {
+    const hash = manifest.createdState?.[rel]?.sha256;
+    if (!hash || !safeManifestPath(rel)) continue;
+    try {
+      if (sha256(await readFile(join(dir, rel), "utf8")) === hash) own.add(rel);
+    } catch {}
+  }
+  if (manifest?.options?.claudeHooks) {
+    try {
+      const cfg = JSON.parse(await readFile(join(dir, ".claude", "settings.json"), "utf8"));
+      const hooks = cfg && typeof cfg.hooks === "object" ? cfg.hooks : {};
+      const onlyOurs = Object.keys(cfg).every((k) => k === "hooks") && Object.values(hooks).every((list) =>
+        Array.isArray(list) && list.every((m) => (m.hooks || []).every((h) => String(h.command || "").includes(CLAUDE_HOOK_MARK))));
+      if (onlyOurs) own.add(".claude/settings.json");
+    } catch {}
+  }
+  return own;
 }
 /** Replace the existing marked block in place (used when install options change the block). */
 function replaceMarkedBlock(current, block) {
@@ -1098,13 +1142,15 @@ async function init() {
   const p = await profile(target);
   log(`profile: files=${p.files} size=${p.size} monorepo=${p.monorepo}`);
 
+  const manifestPath = join(target, ".ai-coding-token-optimizer.json");
+  const previous = await readManifest(manifestPath);
   const allFiles = await walk(target);
-  const allRelSorted = relSort(allFiles, target);
+  // Files this tool installed (and the user has not edited) are not project evidence.
+  const ownFiles = await pristineOwnedFiles(target, previous);
+  const allRelSorted = relSort(allFiles, target).filter((rel) => !ownFiles.has(rel) && !isExcludedPrefix(rel));
   const namesSet = new Set(allRelSorted);
   const evidence = await scanEvidence(target, allRelSorted, namesSet);
 
-  const manifestPath = join(target, ".ai-coding-token-optimizer.json");
-  const previous = await readManifest(manifestPath);
   const created = new Set(previous?.managed || []);
   const createdState = { ...(previous?.createdState || {}) };
   const modifiedEntries = new Set(previous?.modifiedEntries || []);
@@ -1139,13 +1185,15 @@ async function init() {
   };
   const fullBlock = buildEntryBlock(p, options, evidence);
   // A pointer always names the file that actually received the full block, never a file that may not exist.
-  const pointerBlockTo = (canonical) => [
+  // It carries the host's native import, so Claude Code (CLAUDE.md) and Gemini CLI (GEMINI.md) load the
+  // canonical rules once instead of a copy.
+  const pointerBlockTo = (canonical, rel) => [
     markerStart,
     "# AI Coding Token Optimizer",
     `See ${canonical} for the canonical optimizer rules.`,
+    importLineFor(rel, canonical),
     markerEnd
   ].join("\n");
-  const pointerBlock = pointerBlockTo("AGENTS.md");
 
   // An entry file the installer created itself is tracked in `created` (hash-managed), not `modifiedEntries`.
   const installerCreated = (rel) => created.has(rel) && !modifiedEntries.has(rel);
@@ -1161,23 +1209,51 @@ async function init() {
       return false;
     }
   };
+  // A file that already imports the canonical entry needs no pointer; drop a pointer block we added earlier.
+  const applyPointer = async (rel, canonical) => {
+    const path = join(target, rel);
+    const current = await readFile(path, "utf8");
+    if (hasImportOf(removeMarkedBlock(current).content, canonical)) {
+      const cleaned = removeMarkedBlock(current);
+      if (cleaned.changed) {
+        if (!dryRun) await writeFile(path, cleaned.content, "utf8");
+        log(`Removed redundant pointer from ${rel} (it already imports ${canonical}).`);
+      }
+      return;
+    }
+    await applyEntry(rel, pointerBlockTo(canonical, rel));
+  };
+  // One-line native import stub, no markers: the cheapest way for the host to load AGENTS.md.
+  const createImport = async (rel, canonical) => {
+    const line = importLineFor(rel, canonical);
+    if (await writeIfMissing(join(target, rel), line + "\n", created, createdState)) {
+      createdState[rel].importLine = line;
+      log(`Created ${rel} (imports ${canonical}).`);
+    }
+  };
   if (existingAgents) {
     await applyEntry("AGENTS.md", fullBlock);
-    if (existingClaude) await applyEntry("CLAUDE.md", pointerBlock);
+    if (existingClaude) await applyPointer("CLAUDE.md", "AGENTS.md");
     if (existingGemini) {
       if (await isCompactAgentsPointer("GEMINI.md")) {
         log("Preserved compact GEMINI.md pointer to AGENTS.md.");
       } else {
-        await applyEntry("GEMINI.md", pointerBlock);
+        await applyPointer("GEMINI.md", "AGENTS.md");
       }
     }
   } else if (existingClaude) {
     await applyEntry("CLAUDE.md", fullBlock);
-    if (existingGemini) await applyEntry("GEMINI.md", pointerBlockTo("CLAUDE.md"));
+    if (existingGemini) await applyPointer("GEMINI.md", "CLAUDE.md");
   } else if (existingGemini) {
     await applyEntry("GEMINI.md", fullBlock);
   } else {
     await writeIfMissing(join(target, "AGENTS.md"), fullBlock + "\n", created, createdState);
+  }
+  // AGENTS.md is the canonical entry (Kilo, OpenCode, Codex read it). Claude Code and Gemini CLI read their
+  // own files, so give them a one-line import. Legacy CLAUDE/GEMINI-only layouts keep their choice.
+  if (existingAgents || (!existingClaude && !existingGemini)) {
+    if (!existingClaude) await createImport("CLAUDE.md", "AGENTS.md");
+    if (!existingGemini) await createImport("GEMINI.md", "AGENTS.md");
   }
   const ruleNames = [...(options.rules ? RUNTIME_RULES : []), ...(options.speed ? SPEED_RULES : [])];
   for (const name of ruleNames) {
@@ -1430,9 +1506,13 @@ async function uninstallCreatedFile(rel, state) {
       return;
     }
     const cleaned = removeMarkedBlock(current);
+    const unimported = state.importLine ? removeExactLine(current, state.importLine) : { changed: false };
     if (cleaned.changed) {
       await writeFile(path, cleaned.content, "utf8");
       log(`preserved user edits in ${rel}; removed only optimizer block.`);
+    } else if (unimported.changed) {
+      await writeFile(path, unimported.content, "utf8");
+      log(`preserved user edits in ${rel}; removed only the optimizer import line.`);
     } else {
       log(`preserved user-edited file: ${rel}`);
     }
