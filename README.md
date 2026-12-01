@@ -1,4 +1,4 @@
-# AI Coding Token Optimizer v2.5
+# AI Coding Token Optimizer v2.6
 
 Reusable guidance for reducing coding-agent context waste while preserving correctness.
 
@@ -134,6 +134,15 @@ Copies the hooks to `.claude/hooks/ai-coding-token-optimizer/` and adds Bash `Pr
 - No read guard, so nothing needs a `PostCompact` reset.
 
 To install by hand instead, merge the `hooks` block from [`plugins/claude-code/settings.example.json`](plugins/claude-code/settings.example.json) into a project's `.claude/settings.json` (or `.claude/settings.local.json`) and change the path to this checkout. Per project: `.claude/allow-install` lets blocked commands through for one task; `.claude/no-compact` turns trimming off. Any hook error fails open (no output, exit 0).
+
+### Antigravity CLI (agy) hooks (opt-in)
+
+`plugins/antigravity/hooks.mjs` is an adapter for the [Antigravity CLI](https://antigravity.google) lifecycle hooks (`hooks.json` in an `.agents/` customization root, or the global `~/.gemini/config/`). It reuses the OpenCode v2 policy core. agy's `PostToolUse` cannot see the tool result, so shell output is trimmed by rewriting the command (`overwrite.CommandLine`) to run through `plugins/antigravity/run.mjs`, which runs it in Windows PowerShell (the shell agy uses on Windows), passes the real exit code through and prints the compacted output.
+- **run_command:** installs/downloads and dev servers are denied with a reason (node_modules is first borrowed from the main checkout when `linkNodeModules` is on and the lockfile matches); Unix pipes (`| head`, `| grep`, ...) are rewritten for PowerShell; long output is compacted; with `dedupeRepeatedFailures`, an identical failure with no file changed is answered once with a short note.
+- **read_file:** whole-file lock-file reads are denied; reads without an end line are capped at `readMaxLines`; tiny ranges are widened to `readMinLines`; an unchanged range read again within a few calls is answered once with a short note (reading it again returns the text). Reads are remembered only after they succeed (`PostToolUse` on `read_file`).
+- Not possible on agy: trimming `grep_search`/`list_dir` output (no result access) and dropping tools from the prompt.
+
+Install: copy [`plugins/antigravity/hooks.example.json`](plugins/antigravity/hooks.example.json) to `.agents/hooks.json` (or `~/.gemini/config/hooks.json`) and change the path. Options: env `AI_CODING_TOKEN_OPTIMIZER_OPTIONS` (JSON, same keys as the OpenCode plugin, including `logFile`). Per project: empty files `.agents/allow-install`, `.agents/block-build`, `.agents/no-compact`, `.agents/no-read-guard`. State for the read/failure dedupe lives in the OS temp folder, one file per agy conversation. Any hook error fails open. Verified in real `agy acp` sessions: a 400-line output 3,492 -> 624 chars, a repeated failure 1,201 -> 316 chars, a repeated 500-line read answered with a note, a whole lock-file read blocked.
 
 ### Other tools (Tokenade, RTK, snip)
 - **Tokenade** installs a real Kilo/OpenCode plugin and compacts more than shell output (file reads, MCP, web). If you install it, do not also enable `--with-kilo-plugin` compaction (create `.kilo/no-compact`); the install/build guard can stay.
