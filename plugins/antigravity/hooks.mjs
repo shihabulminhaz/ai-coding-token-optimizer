@@ -96,10 +96,10 @@ export function handle(input, options = {}) {
       return { decision: "deny", reason: `Blocked by ai-coding-token-optimizer (${why}).${tail}` };
     }
     if (!o.compact || f.noCompact) {
-      const fixed = o.fixPowerShell ? psFix(command) : command;
+      const fixed = o.fixPowerShell && process.platform === "win32" ? psFix(command) : command;
       return fixed === command ? null : { decision: "allow", overwrite: { CommandLine: fixed } };
     }
-    const fixed = o.fixPowerShell ? psFix(command) : command;
+    const fixed = o.fixPowerShell && process.platform === "win32" ? psFix(command) : command;
     const b64 = Buffer.from(fixed, "utf8").toString("base64");
     return { decision: "allow", overwrite: { CommandLine: `node "${RUN}" ${String(conv || "default").replace(/[^\w.-]/g, "_")} ${b64}` } };
   }

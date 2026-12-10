@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ai-coding-token-optimizer — runs one agy shell command (base64) in Windows PowerShell, the shell
+// ai-coding-token-optimizer — runs one agy shell command (base64) in Windows PowerShell (bash off Windows), the shell
 // agy uses, and prints its output compacted. Exit code is passed through.
 // A failing command that fails again with the same output while no file changed is answered with
 // a short note instead of the same output (running it once more returns the full output).
@@ -16,8 +16,11 @@ const cwd = process.cwd();
 // PowerShell -Command reports only 1 for a failed native program; pass its real exit code through
 // (a failing cmdlet as the last statement still exits 1).
 const script = `${command}\n$__ok = $?; if ($LASTEXITCODE) { exit $LASTEXITCODE }; if (-not $__ok) { exit 1 }`;
-const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-  { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+// Off Windows agy runs commands in bash, so this does too (bash passes the real exit code itself).
+const child = process.platform === "win32"
+  ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
+  : spawn("bash", ["-c", command], { stdio: ["ignore", "pipe", "pipe"] });
 let raw = "";
 child.stdout.on("data", (d) => (raw += d.toString()));
 child.stderr.on("data", (d) => (raw += d.toString()));
