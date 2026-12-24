@@ -56,7 +56,7 @@ child.on("close", (code) => {
     }
     saveState(conv, s);
   }
-  if (o.compact) text = compact(raw, o);
+  if (o.compact) text = compact(raw, exit === 0 ? { ...o, command } : o);
   if (text.length !== raw.length) record({ kind: "compacted", tool: "run_command", beforeChars: raw.length, afterChars: text.length });
   process.stdout.write(text);
   process.exitCode = exit; // not process.exit(): that can cut off output still being written to a pipe

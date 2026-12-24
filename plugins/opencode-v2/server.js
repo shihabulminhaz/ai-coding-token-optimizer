@@ -260,7 +260,7 @@ export function createPlugin() {
           }
         }
         if (NEVER_COMPACT.has(e.tool) || !cfg.compact || flag("no-compact")) return;
-        const opts = SHELL_TOOLS.has(e.tool) ? cfg : { ...cfg, maxLines: cfg.otherMaxLines };
+        const opts = SHELL_TOOLS.has(e.tool) ? { ...cfg, command: e.input?.command } : { ...cfg, maxLines: cfg.otherMaxLines };
         const before = textOf(e.result).length;
         if (mapText(e.result, (t) => compact(t, opts))) {
           await record({ kind: "compacted", tool: e.tool, session: e.sessionID, beforeChars: before, afterChars: textOf(e.result).length });

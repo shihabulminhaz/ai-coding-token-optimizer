@@ -80,8 +80,8 @@ function handleInner(input, options) {
     // A failed call arrives as a plain error string; leave it untouched so the error is seen in full.
     if (!resp || typeof resp !== "object" || Array.isArray(resp) || resp.isImage) return null;
     if (typeof resp.stdout !== "string" && typeof resp.stderr !== "string") return null;
-    const copts = { maxLines: o.maxLines, head: o.head, tail: o.tail, middleHits: o.middleHits, maxChars: o.maxChars };
-    const stdout = typeof resp.stdout === "string" ? compact(resp.stdout, copts) : resp.stdout;
+    const copts = { maxLines: o.maxLines, head: o.head, tail: o.tail, middleHits: o.middleHits, maxChars: o.maxChars, sourceLines: o.sourceLines };
+    const stdout = typeof resp.stdout === "string" ? compact(resp.stdout, { ...copts, command: input.tool_input?.command }) : resp.stdout;
     const stderr = typeof resp.stderr === "string" ? compact(resp.stderr, copts) : resp.stderr;
     const len = (a, b) => (typeof a === "string" ? a.length : 0) + (typeof b === "string" ? b.length : 0);
     record(options.statsFile, { t: new Date().toISOString(), s: input.session_id, before: len(resp.stdout, resp.stderr), after: len(stdout, stderr) });

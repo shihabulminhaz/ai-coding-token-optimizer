@@ -39,8 +39,8 @@ function blockedReason(command, { blockInstall = true, blockBuild = false, cwd }
   return sharedBlockedReason(command, { cwd, blockInstall, blockBuild });
 }
 
-function compact(text) {
-  return sharedCompact(text, { maxLines: 80, head: 25, tail: 40 });
+function compact(text, command) {
+  return sharedCompact(text, { maxLines: 80, head: 25, tail: 40, command });
 }
 
 export const AiCodingTokenOptimizer = failOpen(async ({ directory } = {}) => {
@@ -158,7 +158,7 @@ export const AiCodingTokenOptimizer = failOpen(async ({ directory } = {}) => {
       if (input?.tool !== "bash" || typeof output?.output !== "string") return;
       if (existsSync(join(kiloDir, "no-compact"))) return;
       const before = output.output;
-      const after = compact(before);
+      const after = compact(before, input.args?.command);
       if (after.length >= before.length) return;
       output.output = after;
       await record({ kind: "compacted", session: input.sessionID, beforeChars: before.length, afterChars: after.length });

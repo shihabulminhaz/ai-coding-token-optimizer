@@ -94,6 +94,7 @@ Cutting harder would save more, but an agent that misses an error makes mistakes
 
 - **Short output is never touched.** Trimming starts above 80 lines or 24,000 characters. In the Claude Code log below, 74% of outputs went through unchanged.
 - **Errors stay whole.** For TypeScript, ESLint, Node test, Vitest, Jest, Next.js, Python and PowerShell errors, the complete error block is kept: file, message, expected and actual values. In a check on 13 failing outputs (8 synthetic, 5 real), no needed detail was lost.
+- **Source files stay in one piece.** A code file printed with `cat`, `sed -n` or `head` is sent whole up to 250 lines. A longer one is cut once, with the line number to go on from.
 - **Other long output** keeps its first 25 lines, last 40 lines, and up to 30 error or warning lines from the middle.
 - **Nothing disappears silently.** A note says how much was left out and how to get it.
 - **Your code is not touched.** Edits and searches are never blocked, and trimming changes only what the model sees.

@@ -2,6 +2,7 @@
 
 ## 2.7.0
 First public release.
+- Source files printed with `cat`, `sed -n` or `head` are sent whole up to 250 lines, and longer ones as one continuous part. Cutting their middle made the agent read them again.
 - Claude Code hooks also cover the PowerShell tool, not only Bash.
 - Text written to a file through a heredoc is no longer mistaken for a command.
 - Fewer wrong blocks: scripts named `ci` or `update`, comments, and searches for "npm install" are allowed.

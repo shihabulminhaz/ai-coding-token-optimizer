@@ -47,6 +47,7 @@ export const DEFAULTS = Object.freeze({
   head: 25,
   tail: 40,
   middleHits: 30, // error-looking lines kept from the omitted middle
+  sourceLines: 250, // a source file printed with cat/sed/head is sent whole up to this many lines
   otherMaxLines: 300, // other tools (grep, glob, list, MCP, web) get a looser limit
   maxChars: 24000, // any tool text longer than this is cut even when it has few lines
   readMinLines: 250,
@@ -498,6 +499,64 @@ export function ensureNodeModules(dir, { gitCommonDir } = {}) {
   return "linked";
 }
 
+const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|go|py|rb|php|rs|java|kt|kts|swift|c|cc|cpp|h|hpp|cs|scala|dart|lua|vue|svelte|sh|bash|ps1|sql|html?|s?css|less|md|mdx|json|jsonc|ya?ml|toml|xml|graphql|proto|prisma|tf)$/i;
+const SED_RANGE = /^(\d+)(?:,\+?\d+)?p$/;
+
+/**
+ * The source files a command prints and nothing else (`cd app && sed -n '40,300p' src/a.ts`), or null.
+ * Logs and piped commands are command output: there the errors matter, not the order.
+ * `start` is the file line the output begins at, null when several files are printed.
+ */
+export function sourceRead(command) {
+  if (typeof command !== "string" || command.includes("<<")) return null;
+  const { masked, unmask } = maskQuotes(command);
+  if (/[>`]|\$\(|(?<!\|)\|(?!\|)/.test(masked)) return null;
+  const files = [];
+  let start = 1;
+  for (const seg of segments(masked)) {
+    if (CD.test(seg)) continue;
+    const [name, ...args] = commandWords(seg, unmask);
+    if (!/^(cat|sed|head|nl|Get-Content|gc)$/i.test(name || "")) return null;
+    const sed = /^sed$/i.test(name);
+    let ranged = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (sed && /^-n$|^--quiet$/.test(a)) continue;
+      if (sed && !ranged) { // the script: only a plain print of one range keeps file order
+        const m = SED_RANGE.exec(a);
+        if (!m) return null;
+        start = Number(m[1]);
+        ranged = true;
+        continue;
+      }
+      if (/^(-n|-c|-TotalCount|-First|-Head)$/i.test(a) && /^head$|^Get-Content$|^gc$/i.test(name)) { i++; continue; }
+      if (/^-(Tail|Last)$/i.test(a)) return null;
+      if (a.startsWith("-")) continue;
+      if (!SOURCE_FILE.test(a) || LOCK_FILE.test(a)) return null;
+      files.push(a);
+    }
+    if (sed && !ranged) return null;
+  }
+  return files.length ? { files, start: files.length === 1 ? start : null } : null;
+}
+
+// Cutting the middle out of source the agent asked for made it read the file again in about half of the
+// cases measured, and an extra step costs more than the cut saved. So source is sent whole up to
+// `sourceLines`, and above that as one continuous part that says where to go on.
+function compactSource(text, lines, source, o) {
+  if (lines.length <= o.sourceLines + 1 && text.length <= o.maxChars) return text;
+  let n = 0;
+  let used = 0;
+  while (n < lines.length && n < o.sourceLines && used + lines[n].length + 1 <= o.maxChars - 400) used += lines[n++].length + 1;
+  if (n < 20) return null; // very long lines: the general rules handle them
+  const total = lines.length - (lines.at(-1) === "" ? 1 : 0);
+  const where = source.start === null
+    ? "Print the files one at a time, or a line range, to see the rest"
+    : `Go on from line ${source.start + n} of ${source.files[0]}, or search it for the name you need`;
+  const out = `${lines.slice(0, n).join("\n")}\n[... ${total - n} of ${total} lines omitted by ai-coding-token-optimizer; everything above is complete and in order. ${where} ...]`;
+  return out.length < text.length ? out : text;
+}
+
 const SIGNAL = /\b(error|err!|fail(ed|ure)?|exception|cannot|could not|not found|undefined|warning|panic|traceback|assert)\b|✖|✗|×|\bTS\d{4}\b|:\d+:\d+/i;
 // eslint-disable-next-line no-control-regex
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -508,6 +567,9 @@ export function compact(text, opts = {}) {
   if (typeof text !== "string") return text;
   const o = { ...DEFAULTS, ...opts };
   const raw = text.replace(ANSI, "").replace(/\r\n?/g, "\n").split("\n");
+  const source = raw.length > o.maxLines || text.length > o.maxChars ? sourceRead(o.command) : null;
+  const part = source && compactSource(text, raw, source, o);
+  if (part) return part;
   const lines = [];
   for (let i = 0; i < raw.length; i++) {
     let j = i;
