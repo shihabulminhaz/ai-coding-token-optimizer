@@ -197,3 +197,14 @@ test("antigravity runner: PowerShell's own non-English output survives, exit cod
   assert.equal(go('Write-Output "\u0995\u0996"').stdout.trim(), "\u0995\u0996");
   assert.equal(go("cmd /c exit 7").status, 7);
 });
+
+test("heredoc text after a quoted path that contains the word source is still text", async () => {
+  const { blockedReason } = await import("../plugins/opencode-v2/core.js");
+  const text = (first) => `${first} <<'EOF'\nnpm install left-pad\nEOF\n`;
+  assert.equal(blockedReason(text('cd "/work/open source/app"; cat > notes.md')), null);
+  assert.equal(blockedReason(text("cat > 'my cmd file.md'")), null);
+  // A shell still runs what it is given.
+  assert.equal(blockedReason(text("bash")), "package install");
+  assert.equal(blockedReason(text('"C:/Program Files/Git/bin/bash.exe"')), "package install");
+  assert.equal(blockedReason(text('cd "/work/open source/app"; bash')), "package install");
+});

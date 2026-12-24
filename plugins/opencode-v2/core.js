@@ -347,6 +347,10 @@ export function commandDir(command, cwd) {
 // (`bash <<EOF`, `cat <<EOF | sh`). Command substitutions in an unquoted heredoc still run, so they stay.
 const HEREDOC = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_]\w*))/;
 const HEREDOC_SHELL = /(^|[\s;|&(\/])(bash|sh|zsh|dash|ksh|wsl|pwsh|powershell|cmd|ssh|xargs|eval|source)(\.exe)?(?=$|[\s;|&)<])/i;
+const QUOTED_SHELL = /(^|[\\/])(bash|sh|zsh|dash|ksh|wsl|pwsh|powershell|cmd|ssh)(\.exe)?$/i;
+// `cd "/work/open source/app"; cat > a.md <<'EOF'`: a word inside a quoted path is no shell, a quoted
+// path to one (`"C:/Program Files/Git/bin/bash.exe" <<EOF`) is.
+const unquotedWords = (line) => line.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"/g, (_, a, b) => (QUOTED_SHELL.test(a ?? b) ? " bash " : '""'));
 export function dropHeredocText(command) {
   if (!command.includes("<<")) return command;
   const lines = command.split(/\r?\n/);
@@ -354,7 +358,7 @@ export function dropHeredocText(command) {
   for (let i = 0; i < lines.length; i++) {
     out.push(lines[i]);
     const m = HEREDOC.exec(lines[i]);
-    if (!m || lines[i][m.index - 1] === "<" || HEREDOC_SHELL.test(lines[i])) continue;
+    if (!m || lines[i][m.index - 1] === "<" || HEREDOC_SHELL.test(unquotedWords(lines[i]))) continue;
     const before = lines[i].slice(0, m.index).replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "");
     if (/['"]/.test(before)) continue; // the << is inside a quoted string
     const word = m[2] ?? m[3] ?? m[4];
