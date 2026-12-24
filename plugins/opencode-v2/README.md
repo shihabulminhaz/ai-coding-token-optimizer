@@ -86,7 +86,7 @@ Also: `readMaxLines` (e.g. 500) gives reads without a limit a page size (the rea
 continue), and `fixPowerShell` (on by default) rewrites `| tail -n N`, `| head`, `| grep`, `| wc -l`
 to PowerShell when the shell is PowerShell (skipped inside `bash -c`).
 
-Options (all optional): `dropTools` [], `readMaxLines` 0 (off), `fixPowerShell` true, `maxLines` 80, `head` 25, `tail` 40, `middleHits` 30, `otherMaxLines` 300,
+Options (all optional): `dropTools` [], `readMaxLines` 0 (off), `fixPowerShell` true, `maxLines` 80, `head` 25, `tail` 40, `middleHits` 30, `sourceLines` 250 (a source file printed with `cat`, `sed -n` or `head` is sent whole up to this many lines; use about 150 when your model compacts at a small context), `otherMaxLines` 300,
 `maxChars` 24000, `readMinLines` 250, `dedupeWithinCalls` 12, `blockInstall`, `blockDevServer`,
 `blockBuild`, `readGuard`, `compact`, `logFile` (absolute path; numbers only, no output text).
 
