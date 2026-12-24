@@ -140,6 +140,14 @@ npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure --session befo
 
 How to run a fair test: [references/measuring.md](references/measuring.md).
 
+## Save more in Claude Code
+
+In long sessions most of the cost is old context sent again on every step, which trimming alone does not fix. These settings are yours to choose; this tool does not change them:
+
+- **Check where compaction starts.** A model with a 1M window can carry several hundred thousand tokens per step before it summarises. `autoCompactWindow` in `~/.claude/settings.json` sets an earlier point. Too early costs more, because the agent has to read things again.
+- **Turn off connectors you do not use.** Each one adds its tool names and instructions to every session. `/mcp` lists them.
+- **Start a new session for a new task,** so the old one is not carried along.
+
 ## Other commands
 
 | Command | Purpose |
