@@ -1,0 +1,15 @@
+name: Share your numbers
+description: Before and after from your own work
+labels: [results]
+body:
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Output of `measure`
+      description: It holds sizes and counts only, but check it before you post.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Tool, model and kind of project

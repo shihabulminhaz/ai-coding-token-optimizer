@@ -1,0 +1,10 @@
+{
+  "ai-coding-token-optimizer": {
+    "PreToolUse": [
+      { "matcher": "run_command|read_file", "hooks": [{ "type": "command", "command": "node \"/path/to/ai-coding-token-optimizer/plugins/antigravity/hooks.mjs\"", "timeout": 15 }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "read_file", "hooks": [{ "type": "command", "command": "node \"/path/to/ai-coding-token-optimizer/plugins/antigravity/hooks.mjs\"", "timeout": 15 }] }
+    ]
+  }
+}

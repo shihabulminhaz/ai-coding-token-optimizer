@@ -1,0 +1,19 @@
+# Changelog
+
+## 2.7.0
+First public release.
+- Claude Code hooks also cover the PowerShell tool, not only Bash.
+- Text written to a file through a heredoc is no longer mistaken for a command.
+- Fewer wrong blocks: scripts named `ci` or `update`, comments, and searches for "npm install" are allowed.
+- Fewer missed blocks: bare `yarn`, `PORT=3000 npm run dev`, and commands after a single `&`.
+- Hooks no longer switch off silently when the project is opened through a symlinked folder.
+- Antigravity: non-English output is no longer garbled, and long output is not cut off at exit.
+- Optional `--stats <file>` for the Claude Code hooks: logs output sizes before and after trimming (never text).
+- `uninstall` removes `.claude/settings.json` when `init` created it and nothing else is in it.
+
+## Before the public release
+- **2.6:** Antigravity CLI adapter; `CLAUDE.md` / `GEMINI.md` import `AGENTS.md`; safer command parsing and read guard.
+- **2.5:** read guard: widens tiny reads, answers unchanged repeat reads with a short note, blocks whole lock-file reads.
+- **2.4:** Kilo Code / OpenCode plugin; rules rewritten after measuring that cost is driven by turns x context.
+- **2.3:** `measure` command and opt-in rules.
+- **2.1:** one-command installer.

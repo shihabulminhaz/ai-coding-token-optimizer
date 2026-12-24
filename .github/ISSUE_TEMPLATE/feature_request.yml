@@ -1,0 +1,15 @@
+name: Idea
+description: A new output format, tool or option
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What costs you tokens today
+      description: An example output helps most. Remove private paths and keys first.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help

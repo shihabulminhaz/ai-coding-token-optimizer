@@ -1,0 +1,57 @@
+{
+  "name": "ai-coding-token-optimizer",
+  "version": "2.7.0",
+  "description": "Reduce token usage in Claude Code, OpenCode, Kilo Code and Antigravity CLI: trims noisy shell output and blocks surprise installs. Zero dependencies.",
+  "type": "module",
+  "bin": {
+    "ai-coding-token-optimizer": "bin/optimizer.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shihabulminhaz/ai-coding-token-optimizer.git"
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "author": "Md. Shihabul Minhaz (https://github.com/shihabulminhaz)",
+  "homepage": "https://github.com/shihabulminhaz/ai-coding-token-optimizer#readme",
+  "bugs": {
+    "url": "https://github.com/shihabulminhaz/ai-coding-token-optimizer/issues"
+  },
+  "keywords": [
+    "claude-code",
+    "claude-code-hooks",
+    "opencode",
+    "kilo-code",
+    "antigravity",
+    "ai-agents",
+    "coding-agent",
+    "ai-coding",
+    "token-optimization",
+    "token-usage",
+    "context-window",
+    "context-engineering",
+    "cost-optimization",
+    "developer-tools",
+    "llm",
+    "cli"
+  ],
+  "files": [
+    "bin/",
+    "plugins/",
+    "rules/",
+    "references/",
+    "scripts/",
+    "docs/",
+    "SKILL.md",
+    "AGENTS.md",
+    "CHANGELOG.md"
+  ]
+}

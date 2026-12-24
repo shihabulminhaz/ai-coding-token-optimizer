@@ -1,0 +1,25 @@
+name: Bug report
+description: Something was blocked, trimmed or installed wrongly
+labels: [bug]
+body:
+  - type: dropdown
+    id: tool
+    attributes:
+      label: Tool
+      options: [Claude Code, OpenCode, Kilo Code, Antigravity CLI, Command line (init, measure, ...)]
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Optimizer version, tool version, Node.js version and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command, what you expected and what you got. Remove private paths and keys first.
+    validations:
+      required: true

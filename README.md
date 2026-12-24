@@ -1,0 +1,184 @@
+# AI Coding Token Optimizer
+
+[![test](https://github.com/shihabulminhaz/ai-coding-token-optimizer/actions/workflows/test.yml/badge.svg)](https://github.com/shihabulminhaz/ai-coding-token-optimizer/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+**Reduce token usage in Claude Code and other AI coding agents.** Keeps noisy shell output out of the context window, and stops surprise installs and dev servers.
+
+**Saves 25–71% of the input tokens that tool output costs**, without hiding the errors your agent needs ([results](#results), [how it stays safe](#safe-by-design)).
+
+Works with **Claude Code, OpenCode, Kilo Code and Antigravity CLI**. No dependencies and no account.
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-claude-hooks
+```
+
+## Why
+
+An agent re-sends the whole conversation on every step. A 400-line test log is not paid for once; it is carried along for the rest of the session. This tool shortens that log before the model sees it and keeps the parts that matter: the start, the end, and the errors in between.
+
+```text
+line 1
+...
+[... 335 lines omitted by ai-coding-token-optimizer. Re-run a narrower command
+ (one file, a filter, or a line range) if you need them ...]
+...
+line 400
+```
+
+## Who it is for
+
+- You use one of the four agents above on medium or large projects.
+- Your agent often runs tests, type checks, linters, or searches with long output.
+- You do not want an agent to run `npm install` or start a dev server without asking.
+
+It will help little on tiny projects or in chats that run few commands.
+
+## Install
+
+You need Node.js 18+ (22.13+ for `measure --kilo`). Run from your project folder and pick your tool:
+
+| Tool | Command |
+|---|---|
+| Claude Code | `npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-claude-hooks` |
+| OpenCode 2.x | `npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-opencode-plugin` |
+| Kilo Code | `npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-kilo-plugin` |
+| Antigravity CLI | [Copy one config file](docs/hosts.md#antigravity-cli-agy-hooks-opt-in) |
+
+Then restart the agent. Add `--dry-run` to see the changes first. Flags can be combined.
+
+`init` also adds a short, marked block of rules to `AGENTS.md` (or your existing `CLAUDE.md` / `GEMINI.md`) and, on projects above 200 files, small navigation maps in `docs/map/`. Your own text is kept.
+
+**Uninstall:**
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer uninstall . --yes
+```
+
+This removes only what the installer added.
+
+## What it does
+
+| | Claude Code | OpenCode | Kilo Code | Antigravity |
+|---|:-:|:-:|:-:|:-:|
+| Trim long shell output, keep errors | ✅ | ✅ | ✅ | ✅ |
+| Block package installs and downloads | ✅ | ✅ | ✅ | ✅ |
+| Block dev servers that never exit | ✅ | ✅ | ✅ | ✅ |
+| Avoid repeat and tiny file reads | – | ✅ | ✅ | ✅ |
+
+If the optimizer itself fails, it steps aside and the agent works as usual.
+
+**Known limits**
+- Claude Code does not let hooks shorten the output of a *failed* command, so that arrives in full.
+- Trimming can hide a line the agent needed. The note tells it to run a narrower command.
+- The block is a guard against waste, not a security sandbox.
+
+Per-tool behaviour and options: [docs/hosts.md](docs/hosts.md).
+
+## Switches
+
+Create an empty file in the project to change behaviour:
+
+| File | Effect |
+|---|---|
+| `allow-install` | allow installs and downloads (dev servers stay blocked) |
+| `no-compact` | turn trimming off |
+| `no-read-guard` | turn the read guard off (not Claude Code) |
+| `block-build` | also block full builds (not Claude Code) |
+
+The folder is `.claude/`, `.opencode/`, `.kilo/` or `.agents/`, matching your tool.
+
+## Safe by design
+
+Cutting harder would save more, but an agent that misses an error makes mistakes and burns more tokens fixing them. So the defaults are moderate:
+
+- **Short output is never touched.** Trimming starts above 80 lines or 24,000 characters. In the Claude Code log below, 74% of outputs went through unchanged.
+- **Errors stay whole.** For TypeScript, ESLint, Node test, Vitest, Jest, Next.js, Python and PowerShell errors, the complete error block is kept: file, message, expected and actual values. In a check on 13 failing outputs (8 synthetic, 5 real), no needed detail was lost.
+- **Other long output** keeps its first 25 lines, last 40 lines, and up to 30 error or warning lines from the middle.
+- **Nothing disappears silently.** A note says how much was left out and how to get it.
+- **Your code is not touched.** Edits and searches are never blocked, and trimming changes only what the model sees.
+
+## Results
+
+**About 13 million input tokens saved so far** in the author's own work and testing (15 November to 24 December 2026).
+
+Whatever a command prints becomes input tokens for the model. This is how much of that input was saved:
+
+| Tool | Before | After | Tokens saved | Saving |
+|---|--:|--:|--:|--:|
+| OpenCode | 16.4M | 7.5M | 8.9M | **54%** |
+| Antigravity CLI | 4.3M | 1.2M | 3.1M | **71%** |
+| Claude Code | 2.7M | 2.0M | 0.7M | **25%** |
+| Kilo Code | 0.8M | 0.4M | 0.4M | **54%** |
+| **Total** | **24.2M** | **11.1M** | **13.1M** | **54%** |
+
+What that means for one shortened output, on average:
+
+| Tool | Outputs shortened | Before | After |
+|---|--:|--:|--:|
+| OpenCode | 12,557 | 1,310 tokens | 600 tokens |
+| Antigravity CLI | 1,434 | 3,030 tokens | 860 tokens |
+| Claude Code | 1,376 of 5,296 | 1,210 tokens | 700 tokens |
+| Kilo Code | 677 | 1,150 tokens | 520 tokens |
+
+**Where the saving comes from**
+- **Input tokens:** counted above, once per output. Agents re-send the conversation on every step, so a shorter output keeps saving on later steps too. That extra is not counted.
+- **Blocked installs and dev servers:** their logs never reach the model. Not counted either.
+- **Output tokens** (what the model writes): not reduced by this tool.
+
+**How to read the numbers**
+- Tokens are estimated at 4 characters each, from 19,966 logged outputs.
+- The Claude Code row counts every shell output, including short ones that need no trimming. The other logs cover almost only outputs that were shortened, so their saving across all outputs, and the 54% total, would be lower if everything were counted.
+- This is the saving on tool output, not on the whole bill. Prompts, file contents and replies are extra.
+
+Total session tokens vary a lot between runs of the same task. Small tests between versions of this tool went both ways, so no total-saving percentage is claimed here. Measure your own work:
+
+```bash
+npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure --session before.jsonl --compare after.jsonl
+```
+
+How to run a fair test: [references/measuring.md](references/measuring.md).
+
+## Other commands
+
+| Command | Purpose |
+|---|---|
+| `profile .` | show project size and type |
+| `doctor .` | check an existing install |
+| `measure .` | estimate always-loaded context and suggest folders to ignore |
+| `init . --with-rules` | add optional written rules for large files, noisy output and long tasks |
+| `init . --with-speed` | add a guide for splitting big tasks across git worktrees |
+| `init . --with-ignore` | add an ignore file for large dumps and logs |
+
+## FAQ
+
+**How do I reduce token usage in Claude Code?**
+Most of a long session is old context sent again on every step. Keep large outputs out of it: run narrow checks, read parts of files, start a new session for a new task, and let this tool trim the long output that still comes back.
+
+**Does it change what my commands do?**
+No for Claude Code: the command runs as written and only the text the model sees gets shorter. In OpenCode and Antigravity on Windows, Unix pipes such as `| head` are also rewritten to their PowerShell form so they work.
+
+**Does it work with subscriptions as well as API keys?**
+Yes. It works on the tool output, not on the API. With an API key you pay for less input; on a subscription your session has more room.
+
+**Can the agent still see the full output?**
+Yes. The note in a trimmed output tells it to run a narrower command, and `no-compact` turns trimming off.
+
+**Does it work with Cursor, Codex or Gemini CLI?**
+There is no adapter for them yet. Only the written rules that `init` adds to `AGENTS.md` or `GEMINI.md` apply there.
+
+## Privacy
+
+Everything runs on your machine and the tool sends nothing anywhere. Activity logs hold sizes and counts, not commands, output or file contents. `npx` downloads the package from GitHub.
+
+## Support the project
+
+If it saves you tokens, a ⭐ helps other people find it. Sharing your own before and after numbers in an issue helps even more.
+
+## Contributing
+
+Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Changes are listed in the [CHANGELOG](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE) © [Md. Shihabul Minhaz](https://github.com/shihabulminhaz)
