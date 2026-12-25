@@ -207,7 +207,13 @@ Thank you for trying it!
 
 ## Contributing
 
-Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Changes are listed in the [CHANGELOG](CHANGELOG.md).
+Pull requests are welcome, from a typo fix to a whole new adapter. Good places to start:
+
+- **An adapter for another tool,** such as Cursor, Codex CLI or Gemini CLI. All adapters share one core, so each is mostly glue code.
+- **Error formats it does not know yet:** Go, Rust, Java, PHP and others.
+- **A command it blocked or trimmed wrongly,** with a test that shows it.
+
+Every pull request gets a review, and merged work is credited in the [CHANGELOG](CHANGELOG.md). For a bigger change, open an issue first so we can agree on the approach. Setup and tests: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
