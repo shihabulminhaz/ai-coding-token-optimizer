@@ -12,8 +12,8 @@ First public release.
 - Optional `--stats <file>` for the Claude Code hooks: logs output sizes before and after trimming (never text).
 - `uninstall` removes `.claude/settings.json` when `init` created it and nothing else is in it.
 
-## Before the public release
-Developed and used privately since 3 October 2026.
+## Earlier versions
+In development and daily use since 3 October 2026.
 - **2.6** (1 December 2026)**:** Antigravity CLI adapter; `CLAUDE.md` / `GEMINI.md` import `AGENTS.md`; safer command parsing and read guard.
 - **2.5** (15 November 2026)**:** read guard: widens tiny reads, answers unchanged repeat reads with a short note, blocks whole lock-file reads.
 - **2.4** (15 November 2026)**:** Kilo Code / OpenCode plugin; rules rewritten after measuring that cost is driven by turns x context.
