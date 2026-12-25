@@ -103,7 +103,7 @@ Cutting harder would save more, but an agent that misses an error makes mistakes
 
 ## Results
 
-**About 13 million input tokens saved so far** in the author's own work and testing (15 November to 24 December 2026).
+**At least 13 million input tokens saved so far** in the author's own work and testing. That is only what was logged: output trimming started on 15 November 2026, and some use since then ran without a log (Claude Code was not logged until 15 December).
 
 I built this tool for my own daily work and have used and improved it there since October 2026. Every number here was measured in that work, not in a demo. If your agent runs a lot of tests, builds and searches, you can expect savings in the same range; short, quiet commands leave less to save. You do not have to take my word for it: [measure your own work](#measure-your-own-work).
 
