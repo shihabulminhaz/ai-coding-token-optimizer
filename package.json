@@ -13,7 +13,7 @@
     "type": "git",
     "url": "git+https://github.com/shihabulminhaz/ai-coding-token-optimizer.git"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "scripts": {
     "test": "node --test"
   },
@@ -52,6 +52,7 @@
     "docs/",
     "SKILL.md",
     "AGENTS.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "NOTICE"
   ]
 }

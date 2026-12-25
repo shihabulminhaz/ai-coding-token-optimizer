@@ -1,7 +1,7 @@
 # AI Coding Token Optimizer
 
 [![test](https://github.com/shihabulminhaz/ai-coding-token-optimizer/actions/workflows/test.yml/badge.svg)](https://github.com/shihabulminhaz/ai-coding-token-optimizer/actions/workflows/test.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 **Reduce token usage in Claude Code and other AI coding agents.** Keeps noisy shell output out of the context window, and stops surprise installs and dev servers.
 
@@ -199,7 +199,7 @@ Everything runs on your machine and the tool sends nothing anywhere. Activity lo
 
 ## Support the project
 
-I made this for myself and share it free, in the hope that it saves you tokens too. If it does:
+I made this for myself, it has paid off in my own work every day, and I share it free in the hope that you benefit too. If you do:
 
 - ⭐ **Star the repo.** It takes a second, helps other people find it, and keeps me motivated to improve it.
 - 📊 **Share your before and after numbers** in an [issue](https://github.com/shihabulminhaz/ai-coding-token-optimizer/issues), good or bad. Real results decide what gets improved next.
@@ -219,6 +219,6 @@ Every pull request gets a review, and merged work is credited in the [CHANGELOG]
 
 ## License
 
-[MIT](LICENSE) © 2026 [Md. Shihabul Minhaz](https://github.com/shihabulminhaz)
+[Apache License 2.0](LICENSE) © 2026 [Md. Shihabul Minhaz](https://github.com/shihabulminhaz)
 
-You may use, change and share it, also in commercial work. Copies and forks must keep the copyright notice and the license text. The original project lives at [github.com/shihabulminhaz/ai-coding-token-optimizer](https://github.com/shihabulminhaz/ai-coding-token-optimizer).
+You may use, change and share it, also in commercial work. If you redistribute it, changed or not, you must keep the copyright notices, the license and the [NOTICE](NOTICE) file with the original author's name, and say which files you changed. The license does not let anyone use the project's name as their own. The original project lives at [github.com/shihabulminhaz/ai-coding-token-optimizer](https://github.com/shihabulminhaz/ai-coding-token-optimizer).
