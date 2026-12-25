@@ -9,6 +9,8 @@
 
 Works with **Claude Code, OpenCode, Kilo Code and Antigravity CLI**. No dependencies and no account.
 
+![Tool output tokens saved: Antigravity CLI 71%, OpenCode 54%, Kilo Code 54%, Claude Code 25%](docs/assets/results.svg)
+
 ```bash
 npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-claude-hooks
 ```
@@ -217,4 +219,6 @@ Every pull request gets a review, and merged work is credited in the [CHANGELOG]
 
 ## License
 
-[MIT](LICENSE) © [Md. Shihabul Minhaz](https://github.com/shihabulminhaz)
+[MIT](LICENSE) © 2026 [Md. Shihabul Minhaz](https://github.com/shihabulminhaz)
+
+You may use, change and share it, also in commercial work. Copies and forks must keep the copyright notice and the license text. The original project lives at [github.com/shihabulminhaz/ai-coding-token-optimizer](https://github.com/shihabulminhaz/ai-coding-token-optimizer).
