@@ -103,6 +103,8 @@ Cutting harder would save more, but an agent that misses an error makes mistakes
 
 **About 13 million input tokens saved so far** in the author's own work and testing (15 November to 24 December 2026).
 
+I built this tool for my own daily work and have used and improved it there since October 2026. Every number here was measured in that work, not in a demo. If your agent runs a lot of tests, builds and searches, you can expect savings in the same range; short, quiet commands leave less to save. You do not have to take my word for it: [measure your own work](#measure-your-own-work).
+
 Whatever a command prints becomes input tokens for the model. This is how much of that input was saved:
 
 | Tool | Before | After | Tokens saved | Saving |
@@ -132,7 +134,20 @@ What that means for one shortened output, on average:
 - The Claude Code row counts every shell output, including short ones that need no trimming. The other logs cover almost only outputs that were shortened, so their saving across all outputs, and the 54% total, would be lower if everything were counted.
 - This is the saving on tool output, not on the whole bill. Prompts, file contents and replies are extra.
 
-Total session tokens vary a lot between runs of the same task. Small tests between versions of this tool went both ways, so no total-saving percentage is claimed here. Measure your own work:
+### The whole Claude Code session
+
+Trimming works best together with the settings in [Save more in Claude Code](#save-more-in-claude-code). With both in place, my main sessions cost **24% less per step**:
+
+| Average per step | Before | After | Change |
+|---|--:|--:|--:|
+| Context sent | 391K tokens | 257K tokens | **-34%** |
+| Cost, in input-token equivalents | 57K | 43K | **-24%** |
+
+Same model (Claude Opus 5.6), 2,339 steps before and 808 after, 22 to 25 December 2026. This is everyday work, not a controlled test. Trimming was already on before, so most of this drop comes from the earlier compaction point.
+
+### Measure your own work
+
+Total session tokens vary a lot between runs of the same task, so compare several sessions:
 
 ```bash
 npx --yes github:shihabulminhaz/ai-coding-token-optimizer measure --session before.jsonl --compare after.jsonl
@@ -182,7 +197,13 @@ Everything runs on your machine and the tool sends nothing anywhere. Activity lo
 
 ## Support the project
 
-If it saves you tokens, a ⭐ helps other people find it. Sharing your own before and after numbers in an issue helps even more.
+I made this for myself and share it free, in the hope that it saves you tokens too. If it does:
+
+- ⭐ **Star the repo.** It takes a second, helps other people find it, and keeps me motivated to improve it.
+- 📊 **Share your before and after numbers** in an [issue](https://github.com/shihabulminhaz/ai-coding-token-optimizer/issues), good or bad. Real results decide what gets improved next.
+- 🐛 **Report anything it cut that your agent needed.** Those reports matter most.
+
+Thank you for trying it!
 
 ## Contributing
 

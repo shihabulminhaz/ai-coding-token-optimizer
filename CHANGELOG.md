@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.7.0
+## 2.7.0 (24 December 2026)
 First public release.
 - Source files printed with `cat`, `sed -n` or `head` are sent whole up to 250 lines, and longer ones as one continuous part. Cutting their middle made the agent read them again.
 - Claude Code hooks also cover the PowerShell tool, not only Bash.
@@ -13,8 +13,9 @@ First public release.
 - `uninstall` removes `.claude/settings.json` when `init` created it and nothing else is in it.
 
 ## Before the public release
-- **2.6:** Antigravity CLI adapter; `CLAUDE.md` / `GEMINI.md` import `AGENTS.md`; safer command parsing and read guard.
-- **2.5:** read guard: widens tiny reads, answers unchanged repeat reads with a short note, blocks whole lock-file reads.
-- **2.4:** Kilo Code / OpenCode plugin; rules rewritten after measuring that cost is driven by turns x context.
-- **2.3:** `measure` command and opt-in rules.
-- **2.1:** one-command installer.
+Developed and used privately since 3 October 2026.
+- **2.6** (1 December 2026)**:** Antigravity CLI adapter; `CLAUDE.md` / `GEMINI.md` import `AGENTS.md`; safer command parsing and read guard.
+- **2.5** (15 November 2026)**:** read guard: widens tiny reads, answers unchanged repeat reads with a short note, blocks whole lock-file reads.
+- **2.4** (15 November 2026)**:** Kilo Code / OpenCode plugin; rules rewritten after measuring that cost is driven by turns x context.
+- **2.3** (14 November 2026)**:** `measure` command and opt-in rules.
+- **2.1** (4 October 2026)**:** one-command installer.
