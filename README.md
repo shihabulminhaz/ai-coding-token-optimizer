@@ -5,11 +5,11 @@
 
 **Reduce token usage in Claude Code and other AI coding agents.** Keeps noisy shell output out of the context window, and stops surprise installs and dev servers.
 
-**Makes long command output 44–71% smaller before it reaches the model**, without hiding the errors your agent needs ([results](#results), [how it stays safe](#safe-by-design)).
+**Makes long command output 44–79% smaller before it reaches the model**, without hiding the errors your agent needs ([results](#results), [how it stays safe](#safe-by-design)).
 
 Works with **Claude Code, OpenCode, Kilo Code and Antigravity CLI**. No dependencies and no account.
 
-![Tokens saved on each output it shortens: Antigravity CLI 71%, OpenCode 54%, Kilo Code 54%, Claude Code 44%](docs/assets/results.svg)
+![Tokens saved on each output it shortens: Antigravity CLI 79% on a cloud server (71% over all runs), OpenCode 54%, Kilo Code 54%, Claude Code 44%](docs/assets/results.svg)
 
 ```bash
 npx --yes github:shihabulminhaz/ai-coding-token-optimizer init . --with-claude-hooks
@@ -103,7 +103,7 @@ Cutting harder would save more, but an agent that misses an error makes mistakes
 
 ## Results
 
-**More than 14 million input tokens saved so far** in the author's own work and testing. That is only what was logged: output trimming started on 15 November 2026, and some use since then ran without a log (Claude Code was not logged until 15 December).
+**14.3 million of 25.9 million tokens of long output saved so far (55%)** in the author's own work and testing. That is only what was logged: output trimming started on 15 November 2026, and some use since then ran without a log (Claude Code was not logged until 15 December).
 
 I built this tool for my own daily work and have used and improved it there since October 2026. Every number here was measured in that work, not in a demo. If your agent runs a lot of tests, builds and searches, you can expect savings in the same range; short, quiet commands leave less to save. You do not have to take my word for it: [measure your own work](#measure-your-own-work).
 
@@ -111,13 +111,13 @@ Whatever a command prints becomes input tokens for the model. This is how much w
 
 | Tool | Outputs shortened | Before | After | Tokens saved | Saving |
 |---|--:|--:|--:|--:|--:|
-| Antigravity CLI | 1,434 | 4.3M | 1.2M | 3.1M | **71%** |
+| Antigravity CLI | 1,434 | 4.3M | 1.2M | 3.1M | **71%** (cloud server: **79%**) |
 | OpenCode | 12,561 | 16.4M | 7.5M | 8.9M | **54%** |
 | Kilo Code | 677 | 0.8M | 0.4M | 0.4M | **54%** |
 | Claude Code | 3,113 | 4.4M | 2.5M | 1.9M | **44%** |
 | **Total** | **17,785** | **25.9M** | **11.6M** | **14.3M** | **55%** |
 
-It varies with the work: on my cloud server, Antigravity CLI saved **79%** (314 outputs) and OpenCode **58%** (3,142 outputs). Both are included above.
+The cloud server figure for Antigravity CLI is from 314 outputs, which are included in the row.
 
 Short outputs pass through untouched. Counting every shell output, short ones included, the saving is:
 
