@@ -12,7 +12,7 @@ let n = 0;
 const conv = () => `test-${process.pid}-${Date.now()}-${n++}`;
 const pre = (name, args, extra = {}) => ({ hookEventName: "PreToolUse", toolCall: { name, args }, cwd: tmpdir(), conversationId: "c", ...extra });
 const post = (name, args, extra = {}) => ({ ...pre(name, args, extra), hookEventName: "PostToolUse" });
-const decode = (cmd) => Buffer.from(/run\.mjs" \S+ ([\w+/=]+)/.exec(cmd)[1], "base64").toString("utf8");
+const decode = (cmd) => Buffer.from(/node "[^"]*run\.mjs" \S+ ([\w+/=]+)/.exec(cmd)[1], "base64").toString("utf8");
 
 test("agy hooks: run_command installs and dev servers are denied with a reason", () => {
   for (const cmd of ["npm install", "pnpm add zod", "pip install requests", "npm run dev"]) {
