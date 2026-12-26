@@ -1,6 +1,6 @@
 {
   "name": "ai-coding-token-optimizer",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "description": "Reduce token usage in Claude Code, OpenCode, Kilo Code and Antigravity CLI: trims noisy shell output and blocks surprise installs. Zero dependencies.",
   "type": "module",
   "bin": {

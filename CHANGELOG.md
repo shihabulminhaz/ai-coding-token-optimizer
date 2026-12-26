@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.7.1 (26 December 2026)
+- Antigravity: in Auto mode or with `--sandbox`, every shell command failed when this tool was outside the workspace. Commands now run as usual, and [one setting](docs/hosts.md#antigravity-cli-agy-hooks-opt-in) keeps the trimming on.
+
 ## 2.7.0 (24 December 2026)
 First public release.
 - Source files printed with `cat`, `sed -n` or `head` are sent whole up to 250 lines, and longer ones as one continuous part. Cutting their middle made the agent read them again.
