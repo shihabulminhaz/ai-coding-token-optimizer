@@ -2,6 +2,7 @@
 
 ## 2.7.1 (26 December 2026)
 - Antigravity: in Auto mode or with `--sandbox`, every shell command failed when this tool was outside the workspace. Commands now run as usual, and [one setting](docs/hosts.md#antigravity-cli-agy-hooks-opt-in) keeps the trimming on.
+- README: savings for all four tools are now measured the same way. Before, the Claude Code figure covered every output and the others only shortened ones.
 
 ## 2.7.0 (24 December 2026)
 First public release.

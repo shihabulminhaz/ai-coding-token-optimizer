@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">
 <title id="t">Shell output tokens before and after trimming</title>
-<desc id="d">Tokens sent to the model after trimming, as a share of the original: Antigravity CLI 29%, OpenCode 46%, Kilo Code 46%, Claude Code 75%.</desc>
+<desc id="d">Tokens sent to the model after trimming, as a share of the original: Antigravity CLI 29%, OpenCode 46%, Kilo Code 46%, Claude Code 56%.</desc>
 <rect width="960" height="400" rx="14" fill="#0d1117"/>
 <text x="40" y="54" fill="#f0f6fc" font-size="26" font-weight="700">Less noise in, same errors kept</text>
-<text x="40" y="84" fill="#9da7b3" font-size="16">Tool output tokens that reach the model, compared with the original output</text>
+<text x="40" y="84" fill="#9da7b3" font-size="16">Tokens that reach the model from each output it shortens, compared with the original</text>
 <g font-size="18">
 <g fill="#f0f6fc" font-weight="600"><text x="40" y="145">Antigravity CLI</text><text x="40" y="200">OpenCode</text><text x="40" y="255">Kilo Code</text><text x="40" y="310">Claude Code</text></g>
 <g fill="#21262d"><rect x="210" y="124" width="560" height="30" rx="6"/><rect x="210" y="179" width="560" height="30" rx="6"/><rect x="210" y="234" width="560" height="30" rx="6"/><rect x="210" y="289" width="560" height="30" rx="6"/></g>
-<g fill="#3fb950"><rect x="210" y="124" width="162" height="30" rx="6"/><rect x="210" y="179" width="258" height="30" rx="6"/><rect x="210" y="234" width="258" height="30" rx="6"/><rect x="210" y="289" width="420" height="30" rx="6"/></g>
-<g fill="#3fb950" font-weight="700"><text x="790" y="145">71% saved</text><text x="790" y="200">54% saved</text><text x="790" y="255">54% saved</text><text x="790" y="310">25% saved</text></g>
+<g fill="#3fb950"><rect x="210" y="124" width="162" height="30" rx="6"/><rect x="210" y="179" width="258" height="30" rx="6"/><rect x="210" y="234" width="258" height="30" rx="6"/><rect x="210" y="289" width="314" height="30" rx="6"/></g>
+<g fill="#3fb950" font-weight="700"><text x="790" y="145">71% saved</text><text x="790" y="200">54% saved</text><text x="790" y="255">54% saved</text><text x="790" y="310">44% saved</text></g>
 </g>
-<g font-size="14" fill="#9da7b3"><rect x="40" y="352" width="14" height="14" rx="3" fill="#3fb950"/><text x="62" y="364">sent to the model</text><rect x="200" y="352" width="14" height="14" rx="3" fill="#21262d" stroke="#484f58"/><text x="222" y="364">left out</text><text x="920" y="364" text-anchor="end">19,966 logged outputs, 15 Nov to 24 Dec 2026</text></g>
+<g font-size="14" fill="#9da7b3"><rect x="40" y="352" width="14" height="14" rx="3" fill="#3fb950"/><text x="62" y="364">sent to the model</text><rect x="200" y="352" width="14" height="14" rx="3" fill="#21262d" stroke="#484f58"/><text x="222" y="364">left out</text><text x="920" y="364" text-anchor="end">17,785 shortened outputs, 15 Nov to 26 Dec 2026</text></g>
 </svg>
