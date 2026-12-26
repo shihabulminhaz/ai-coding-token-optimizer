@@ -24,6 +24,19 @@ import { fileURLToPath } from "node:url";
 import { LOCK_FILE, blockedReason, commandDir, ensureNodeModules, psFix, settings } from "../opencode-v2/core.js";
 
 const RUN = join(dirname(fileURLToPath(import.meta.url)), "run.mjs").replace(/\\/g, "/");
+
+// agy's sandbox (Auto mode, --sandbox) stops a command from reading files outside the workspace, so run.mjs
+// may be unreadable there, and the hook is not told which mode is on. The shell checks first and otherwise
+// runs the original command untrimmed: losing the trimming is fine, losing the command is not.
+export function wrap(command, runner, { win = process.platform === "win32", workspaces = [], run = RUN } = {}) {
+  const norm = (p) => { const q = resolve(p).replace(/\\/g, "/").replace(/\/+$/, ""); return win ? q.toLowerCase() : q; };
+  const inside = workspaces.some((w) => typeof w === "string" && w && norm(run).startsWith(norm(w) + "/"));
+  if (inside) return runner;
+  return win
+    ? `if (Get-Content -LiteralPath '${run.replace(/'/g, "''")}' -TotalCount 1 -ErrorAction SilentlyContinue) { ${runner} } else {\n${command}\n}`
+    : `if head -n 1 "${run}" >/dev/null 2>&1; then ${runner}; else\n${command}\nfi`;
+}
+
 const STATE_DIR = join(tmpdir(), "ai-coding-token-optimizer-agy");
 
 function flags(cwd) {
@@ -102,7 +115,8 @@ export function handle(input, options = {}) {
     }
     const fixed = o.fixPowerShell && process.platform === "win32" ? psFix(command) : command;
     const b64 = Buffer.from(fixed, "utf8").toString("base64");
-    return { decision: "allow", overwrite: { CommandLine: `node "${RUN}" ${String(conv || "default").replace(/[^\w.-]/g, "_")} ${b64}` } };
+    const runner = `node "${RUN}" ${String(conv || "default").replace(/[^\w.-]/g, "_")} ${b64}`;
+    return { decision: "allow", overwrite: { CommandLine: wrap(fixed, runner, { workspaces: Array.isArray(input.workspacePaths) ? input.workspacePaths : [] }) } };
   }
 
   if (tool === "read_file" && o.readGuard && !f.noReadGuard && typeof args.Path === "string") {

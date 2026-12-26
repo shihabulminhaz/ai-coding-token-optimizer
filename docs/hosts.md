@@ -57,3 +57,9 @@ To install by hand instead, merge the `hooks` block from [`plugins/claude-code/s
 - Not possible on agy: trimming `grep_search`/`list_dir` output (no result access) and dropping tools from the prompt.
 
 Install: copy [`plugins/antigravity/hooks.example.json`](../plugins/antigravity/hooks.example.json) to `.agents/hooks.json` (or `~/.gemini/config/hooks.json`) and change the path. Options: env `AI_CODING_TOKEN_OPTIMIZER_OPTIONS` (JSON, same keys as the OpenCode plugin, including `logFile`). Per project: empty files `.agents/allow-install`, `.agents/block-build`, `.agents/no-compact`, `.agents/no-read-guard`. State for the read/failure dedupe lives in the OS temp folder, one file per agy conversation. Any hook error fails open. Verified in real `agy acp` sessions: a 400-line output 3,492 -> 624 chars, a repeated failure 1,201 -> 316 chars, a repeated 500-line read answered with a note, a whole lock-file read blocked.
+
+**Auto mode and `--sandbox`:** agy then blocks commands from reading files outside your workspace, and that includes this tool's folder. Your commands still run, but their output is not trimmed. To keep trimming on, allow agy to read that folder in `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+"permissions": { "allow": ["read_file(/path/to/ai-coding-token-optimizer)"] }
+```

@@ -47,7 +47,7 @@ const RUNTIME_PACKAGE_JSON = '{\n  "type": "module",\n  "private": true\n}\n';
 const CLAUDE_HOOK_COMMAND = 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/ai-coding-token-optimizer/hooks.mjs"';
 const CLAUDE_HOOK_MARK = "ai-coding-token-optimizer/hooks.mjs";
 
-const VERSION = "2.7.0";
+const VERSION = "2.7.1";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Optional rule files copied into the target only on explicit opt-in.
 const RULES_DIR = "docs/map/rules";

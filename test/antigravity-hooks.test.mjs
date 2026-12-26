@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { handle } from "../plugins/antigravity/hooks.mjs";
+import { handle, wrap } from "../plugins/antigravity/hooks.mjs";
 
 const isWin = process.platform === "win32";
 const script = join(process.cwd(), "plugins", "antigravity", "hooks.mjs");
@@ -12,7 +12,7 @@ let n = 0;
 const conv = () => `test-${process.pid}-${Date.now()}-${n++}`;
 const pre = (name, args, extra = {}) => ({ hookEventName: "PreToolUse", toolCall: { name, args }, cwd: tmpdir(), conversationId: "c", ...extra });
 const post = (name, args, extra = {}) => ({ ...pre(name, args, extra), hookEventName: "PostToolUse" });
-const decode = (cmd) => Buffer.from(cmd.trim().split(/\s+/).pop(), "base64").toString("utf8");
+const decode = (cmd) => Buffer.from(/node "[^"]*run\.mjs" \S+ ([\w+/=]+)/.exec(cmd)[1], "base64").toString("utf8");
 
 test("agy hooks: run_command installs and dev servers are denied with a reason", () => {
   for (const cmd of ["npm install", "pnpm add zod", "pip install requests", "npm run dev"]) {
@@ -28,7 +28,7 @@ test("agy hooks: other commands run through run.mjs, with PowerShell pipe fixes 
   const fixed = win ? "git log | Select-Object -First 5" : "git log | head -5";
   const out = handle(pre("run_command", { CommandLine: "git log | head -5" }), { linkNodeModules: false });
   assert.equal(out.decision, "allow");
-  assert.match(out.overwrite.CommandLine, /run\.mjs" \S+ \S+$/);
+  assert.match(out.overwrite.CommandLine, /node "\S.*run\.mjs" \S+ [\w+/=]+/);
   assert.equal(decode(out.overwrite.CommandLine), fixed);
   assert.equal(handle(pre("run_command", { CommandLine: out.overwrite.CommandLine }), { linkNodeModules: false }), null, "never wraps twice");
   const plain = handle(pre("run_command", { CommandLine: "git log | head -5" }), { linkNodeModules: false, compact: false });
@@ -114,4 +114,24 @@ test("agy run.mjs: the same failure twice with no file change is answered with a
   assert.match(third.stdout, /boom boom/, "running it once more returns the full output");
   writeFileSync(join(dir, "src", "a.txt"), "changed");
   assert.match(run().stdout, /boom boom/, "a file change means a new attempt");
+});
+
+test("agy hooks: when the sandbox hides run.mjs the original command still runs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agy wrap's "));
+  const shell = (cmd) => isWin
+    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { cwd: dir, encoding: "utf8" })
+    : spawnSync("bash", ["-c", cmd], { cwd: dir, encoding: "utf8" });
+  const run = join(dir, "run.mjs").replace(/\\/g, "/");
+  const runner = `node "${run}" c x`;
+  const cmd = wrap("node -e \"console.log('plain', 6*7)\" # note", runner, { run });
+  assert.match(shell(cmd).stdout, /^plain 42\r?\n$/, "unreadable runner: the plain command, no extra text");
+  assert.equal(shell(cmd).stderr, "");
+  assert.notEqual(shell(wrap("node -e \"process.exit(3)\"", runner, { run })).status, 0, "a failure stays a failure");
+  writeFileSync(run, "console.log('trimmed'); process.exitCode = 3;");
+  const r = shell(cmd);
+  assert.match(r.stdout, /^trimmed\r?\n$/, "readable runner: used, and the plain command does not run too");
+  assert.notEqual(r.status, 0, "the runner's failure is passed on");
+  // Inside the workspace the sandbox allows it, so no check is needed.
+  assert.equal(wrap("x", runner, { run, workspaces: [dir] }), runner);
+  assert.notEqual(wrap("x", runner, { run, workspaces: [dir + "-other", dir.slice(0, -1)] }), runner, "a name prefix is not the same folder");
 });

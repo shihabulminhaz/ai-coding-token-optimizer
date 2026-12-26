@@ -32,7 +32,7 @@ test("v2.5.3: empty init creates owned one-line native imports; rerun and uninst
   run("init", dir);
   const manifest = await read(dir, manifestName);
   const state = JSON.parse(manifest);
-  assert.equal(state.version, "2.7.0");
+  assert.equal(state.version, "2.7.1");
   assert.equal(state.entry, "AGENTS.md");
   for (const [rel, line] of Object.entries(imports)) {
     assert.equal(await read(dir, rel), line + "\n");
