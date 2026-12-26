@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">
-<title id="t">Shell output tokens before and after trimming</title>
-<desc id="d">Tokens sent to the model after trimming, as a share of the original: Antigravity CLI 21% (cloud server; 29% over all runs), OpenCode 46%, Kilo Code 46%, Claude Code 56%.</desc>
+<title id="t">Tokens saved on shortened shell output</title>
+<desc id="d">Share of tokens saved on shortened outputs: Antigravity CLI 79% (cloud server; 71% over all runs), OpenCode 54%, Kilo Code 54%, Claude Code 44%.</desc>
 <rect width="960" height="400" rx="14" fill="#0d1117"/>
 <text x="40" y="54" fill="#f0f6fc" font-size="26" font-weight="700">Less noise in, same errors kept</text>
-<text x="40" y="84" fill="#9da7b3" font-size="16">Tokens that reach the model from each output it shortens, compared with the original</text>
+<text x="40" y="84" fill="#9da7b3" font-size="16">Tokens saved on each long output it shortens (longer green bar = more saved)</text>
 <g font-size="18">
 <g fill="#f0f6fc" font-weight="600"><text x="40" y="145">Antigravity CLI</text><text x="40" y="200">OpenCode</text><text x="40" y="255">Kilo Code</text><text x="40" y="310">Claude Code</text></g>
 <g fill="#21262d"><rect x="210" y="124" width="560" height="30" rx="6"/><rect x="210" y="179" width="560" height="30" rx="6"/><rect x="210" y="234" width="560" height="30" rx="6"/><rect x="210" y="289" width="560" height="30" rx="6"/></g>
-<g fill="#3fb950"><rect x="210" y="124" width="118" height="30" rx="6"/><rect x="210" y="179" width="258" height="30" rx="6"/><rect x="210" y="234" width="258" height="30" rx="6"/><rect x="210" y="289" width="314" height="30" rx="6"/></g>
+<g fill="#3fb950"><rect x="210" y="124" width="442" height="30" rx="6"/><rect x="210" y="179" width="302" height="30" rx="6"/><rect x="210" y="234" width="302" height="30" rx="6"/><rect x="210" y="289" width="246" height="30" rx="6"/></g>
 <g fill="#3fb950" font-weight="700"><text x="790" y="145">79% saved*</text><text x="790" y="200">54% saved</text><text x="790" y="255">54% saved</text><text x="790" y="310">44% saved</text></g>
 </g>
-<g font-size="14" fill="#9da7b3"><rect x="40" y="352" width="14" height="14" rx="3" fill="#3fb950"/><text x="62" y="364">sent to the model</text><rect x="200" y="352" width="14" height="14" rx="3" fill="#21262d" stroke="#484f58"/><text x="222" y="364">left out</text><text x="40" y="388" font-size="12">* on a cloud server (314 outputs); 71% over all Antigravity runs</text><text x="920" y="364" text-anchor="end">17,785 shortened outputs, 15 Nov to 26 Dec 2026</text></g>
+<g font-size="14" fill="#9da7b3"><rect x="40" y="352" width="14" height="14" rx="3" fill="#3fb950"/><text x="62" y="364">saved</text><rect x="200" y="352" width="14" height="14" rx="3" fill="#21262d" stroke="#484f58"/><text x="222" y="364">still sent to the model</text><text x="40" y="388" font-size="12">* on a cloud server (314 outputs); 71% over all Antigravity runs</text><text x="920" y="364" text-anchor="end">17,785 shortened outputs, 15 Nov to 26 Dec 2026</text></g>
 </svg>
