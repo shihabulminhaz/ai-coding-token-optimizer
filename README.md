@@ -117,6 +117,8 @@ Whatever a command prints becomes input tokens for the model. This is how much w
 | Claude Code | 3,113 | 4.4M | 2.5M | 1.9M | **44%** |
 | **Total** | **17,785** | **25.9M** | **11.6M** | **14.3M** | **55%** |
 
+It varies with the work: on my cloud server, Antigravity CLI saved **79%** (314 outputs) and OpenCode **58%** (3,142 outputs). Both are included above.
+
 Short outputs pass through untouched. Counting every shell output, short ones included, the saving is:
 
 | Tool | Shell outputs counted | Saving |
